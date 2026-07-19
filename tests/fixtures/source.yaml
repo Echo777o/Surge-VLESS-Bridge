@@ -1,0 +1,82 @@
+proxies:
+  - name: 🇯🇵 DMIT
+    type: vless
+    server: 192.0.2.11
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000011
+    network: tcp
+    tls: true
+    servername: example.com
+    client-fingerprint: chrome
+  - name: 🇯🇵 KDDI
+    type: vless
+    server: jp-kddi.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000012
+    network: tcp
+    tls: true
+    servername: example.com
+    client-fingerprint: chrome
+  - name: 🇺🇸 DMIT Proxy
+    type: vless
+    server: 192.0.2.13
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000013
+    network: tcp
+    tls: true
+    servername: example.com
+    client-fingerprint: chrome
+  - name: 🇺🇸 DMIT qqpw
+    type: vless
+    server: 192.0.2.14
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000014
+    network: tcp
+    tls: true
+    servername: example.com
+    client-fingerprint: chrome
+  - name: 🇯🇵 RFC LITE
+    type: vless
+    server: 192.0.2.15
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000015
+    network: tcp
+    tls: true
+    servername: example.com
+    client-fingerprint: chrome
+  - name: 🇯🇵 GOMAMI
+    type: vless
+    server: jp-gomami.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000016
+    network: tcp
+    tls: true
+    servername: example.com
+    client-fingerprint: chrome
+  - name: 🇭🇰 GOMAMI
+    type: vless
+    server: hk-gomami.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000017
+    network: tcp
+    tls: true
+    servername: example.com
+    client-fingerprint: chrome
+  - name: 🇭🇰 DMIT Victoria
+    type: vless
+    server: hk-victoria.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000018
+    network: tcp
+    tls: true
+    servername: example.com
+    client-fingerprint: chrome
+  - name: 🇭🇰 RFC HKCO
+    type: vless
+    server: hk-rfc.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000019
+    network: tcp
+    tls: true
+    servername: example.com
+    client-fingerprint: chrome

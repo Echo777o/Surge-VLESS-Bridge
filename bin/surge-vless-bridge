@@ -1,0 +1,723 @@
+#!/bin/zsh
+
+set -u
+set -o pipefail
+setopt NO_BG_NICE
+umask 077
+
+SCRIPT_DIR="${0:A:h}"
+INSTALL_ROOT="${SCRIPT_DIR:h}"
+VERSION_FILE="${INSTALL_ROOT}/VERSION"
+MAPPING_FILE="${SURGE_VLESS_BRIDGE_MAPPING_FILE:-${INSTALL_ROOT}/config/nodes.tsv}"
+GENERATOR="${SURGE_VLESS_BRIDGE_GENERATOR:-${INSTALL_ROOT}/lib/generate_mihomo.rb}"
+STATE_DIR="${SURGE_VLESS_BRIDGE_STATE_DIR:-${INSTALL_ROOT}/state}"
+CACHE_DIR="${STATE_DIR}/cache"
+RUNTIME_DIR="${STATE_DIR}/runtime"
+DATA_DIR="${STATE_DIR}/mihomo-data"
+LOG_DIR="${STATE_DIR}/logs"
+STARTUP_LOCK_FILE="${STATE_DIR}/startup.lock"
+SYNC_LOCK_FILE="${STATE_DIR}/sync.lock"
+PID_FILE="${STATE_DIR}/mihomo.pid"
+RUNTIME_CONFIG="${RUNTIME_DIR}/mihomo.yaml"
+CACHED_SOURCE="${CACHE_DIR}/source.yaml"
+CONTROLLER_SOCKET="${STATE_DIR}/mihomo.sock"
+MIHOMO_LOG="${LOG_DIR}/mihomo.log"
+BRIDGE_LOG="${LOG_DIR}/bridge.log"
+
+MIHOMO_BIN="${SURGE_VLESS_BRIDGE_MIHOMO_BIN:-}"
+RUBY_BIN="${SURGE_VLESS_BRIDGE_RUBY_BIN:-}"
+SOURCE_URL="${SURGE_VLESS_BRIDGE_SOURCE_URL:-https://api.github.com/repos/Echo777o/Loon_Scripts/contents/mihomo/DMIT_TYO_Pro_Shinagawa.ruleset_backup.yaml?ref=main}"
+SOURCE_FILE="${SURGE_VLESS_BRIDGE_SOURCE_FILE:-}"
+KEYCHAIN_SERVICE="${SURGE_VLESS_BRIDGE_KEYCHAIN_SERVICE:-com.xuyilang.surge-vless-bridge.github}"
+KEYCHAIN_ACCOUNT="${SURGE_VLESS_BRIDGE_KEYCHAIN_ACCOUNT:-${USER:-$(/usr/bin/id -un)}}"
+SYNC_INTERVAL_SECONDS="${SURGE_VLESS_BRIDGE_SYNC_INTERVAL_SECONDS:-172800}"
+SYNC_RETRY_SECONDS="${SURGE_VLESS_BRIDGE_SYNC_RETRY_SECONDS:-900}"
+SYNC_POLL_SECONDS="${SURGE_VLESS_BRIDGE_SYNC_POLL_SECONDS:-5}"
+LAST_SYNC_SOURCE="none"
+PROJECT_RAW_URL="${SURGE_VLESS_BRIDGE_PROJECT_RAW_URL:-https://raw.githubusercontent.com/Echo777o/Surge-VLESS-Bridge/main}"
+
+mkdir -p "$CACHE_DIR" "$RUNTIME_DIR" "$DATA_DIR" "$LOG_DIR"
+
+timestamp() {
+  /bin/date '+%Y-%m-%d %H:%M:%S'
+}
+
+log() {
+  local message="$*"
+  print -r -- "[$(timestamp)] ${message}" >> "$BRIDGE_LOG"
+  print -r -- "${message}" >&2
+}
+
+resolve_dependencies() {
+  local candidate
+  if [[ -z "$MIHOMO_BIN" ]]; then
+    for candidate in /opt/homebrew/bin/mihomo /usr/local/bin/mihomo "${commands[mihomo]:-}"; do
+      if [[ -n "$candidate" && -x "$candidate" ]]; then
+        MIHOMO_BIN="$candidate"
+        break
+      fi
+    done
+  fi
+
+  if [[ -z "$RUBY_BIN" ]]; then
+    for candidate in /usr/bin/ruby /opt/homebrew/opt/ruby/bin/ruby /usr/local/opt/ruby/bin/ruby "${commands[ruby]:-}"; do
+      if [[ -n "$candidate" && -x "$candidate" ]]; then
+        RUBY_BIN="$candidate"
+        break
+      fi
+    done
+  fi
+
+  [[ -n "$MIHOMO_BIN" && -x "$MIHOMO_BIN" ]] || {
+    log "mihomo was not found; run surge-vless-bridge upgrade or reinstall"
+    return 69
+  }
+  [[ -n "$RUBY_BIN" && -x "$RUBY_BIN" ]] || {
+    log "Ruby was not found; run surge-vless-bridge upgrade or reinstall"
+    return 69
+  }
+}
+
+mapping_ids() {
+  /usr/bin/awk -F '\t' '!/^#/ && NF {print $1}' "$MAPPING_FILE"
+}
+
+mapping_ports() {
+  /usr/bin/awk -F '\t' '!/^#/ && NF {print $4}' "$MAPPING_FILE"
+}
+
+valid_node_id() {
+  local requested="$1"
+  mapping_ids | /usr/bin/grep -Fxq -- "$requested"
+}
+
+validate_positive_integer() {
+  local name="$1"
+  local value="$2"
+  if [[ "$value" != <-> ]] || (( value <= 0 )); then
+    log "${name} must be a positive integer, got: ${value}"
+    return 64
+  fi
+}
+
+launched_by_surge() {
+  [[ "${SURGE_VLESS_BRIDGE_ALLOW_MANUAL_START:-0}" == 1 ]] && return 0
+
+  local ancestor_pid="$PPID"
+  local ancestor_command
+  local depth
+  for depth in {1..4}; do
+    [[ "$ancestor_pid" == <-> ]] || break
+    ancestor_command="$(/bin/ps -p "$ancestor_pid" -o command= 2>/dev/null || true)"
+    if [[ "$ancestor_command" == *'/Applications/Surge.app/Contents/MacOS/Surge'* ]]; then
+      return 0
+    fi
+    ancestor_pid="$(/bin/ps -p "$ancestor_pid" -o ppid= 2>/dev/null | /usr/bin/tr -d ' ' || true)"
+  done
+  return 1
+}
+
+read_token() {
+  local token=""
+
+  token="$(/usr/bin/security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" -w 2>/dev/null || true)"
+  if [[ -n "$token" ]]; then
+    print -r -- "$token"
+    return 0
+  fi
+
+  return 1
+}
+
+fetch_source() {
+  local destination="$1"
+
+  if [[ -n "$SOURCE_FILE" ]]; then
+    /bin/cp "$SOURCE_FILE" "$destination"
+    return 0
+  fi
+
+  local token
+  token="$(read_token)" || {
+    log "No GitHub token found in Keychain service ${KEYCHAIN_SERVICE} for account ${KEYCHAIN_ACCOUNT}"
+    return 1
+  }
+
+  /usr/bin/printf 'header = "Authorization: Bearer %s"\n' "$token" |
+    /usr/bin/curl --config - --location --fail --silent --show-error \
+      --connect-timeout 3 --max-time 8 \
+      --retry 1 --retry-delay 0 --retry-all-errors --retry-max-time 10 \
+      --header 'Accept: application/vnd.github.raw+json' \
+      --header 'X-GitHub-Api-Version: 2022-11-28' \
+      "$SOURCE_URL" --output "$destination"
+}
+
+generate_and_validate() {
+  local source="$1"
+  local candidate="$2"
+  local validation_log="${LOG_DIR}/validation.log"
+
+  resolve_dependencies || return $?
+  "$RUBY_BIN" "$GENERATOR" "$source" "$MAPPING_FILE" "$candidate" "$CONTROLLER_SOCKET" || return 1
+  "$MIHOMO_BIN" -t -d "$DATA_DIR" -f "$candidate" > "$validation_log" 2>&1 || {
+    log "Mihomo rejected the generated configuration; see ${validation_log}"
+    return 1
+  }
+}
+
+acquire_lock() {
+  local lock_file="$1"
+  local label="$2"
+  local attempt
+
+  if [[ -d "$lock_file" ]]; then
+    /bin/rmdir "$lock_file" 2>/dev/null || {
+      log "${label} path is an unexpected non-empty directory: ${lock_file}"
+      return 1
+    }
+  fi
+
+  for attempt in {1..300}; do
+    if /usr/bin/shlock -f "$lock_file" -p $$; then
+      return 0
+    fi
+    /bin/sleep 0.1
+  done
+
+  log "Timed out waiting for ${label}"
+  return 75
+}
+
+release_lock() {
+  local lock_file="$1"
+  [[ -r "$lock_file" ]] || return 0
+  [[ "$(<"$lock_file")" == "$$" ]] || return 0
+  /bin/rm -f "$lock_file"
+}
+
+controller_ready() {
+  [[ -S "$CONTROLLER_SOCKET" ]] || return 1
+  /usr/bin/curl --unix-socket "$CONTROLLER_SOCKET" --fail --silent --show-error \
+    --connect-timeout 1 --max-time 2 'http://localhost/version' >/dev/null
+}
+
+hot_reload_config() {
+  local pid
+  pid="$(read_pid)" || return 1
+  pid_belongs_to_mihomo "$pid" || return 1
+  controller_ready || {
+    log "Mihomo controller socket is unavailable; update saved for the next restart"
+    return 1
+  }
+
+  if ! "$RUBY_BIN" -rjson -e \
+      'STDOUT.write(JSON.generate({"path" => "", "payload" => File.read(ARGV[0], encoding: "UTF-8")}))' \
+      "$RUNTIME_CONFIG" |
+      /usr/bin/curl --unix-socket "$CONTROLLER_SOCKET" --fail --silent --show-error \
+        --connect-timeout 1 --max-time 5 \
+        --request PUT --header 'Content-Type: application/json' \
+        --data-binary @- 'http://localhost/configs?force=true' >/dev/null; then
+    log "Mihomo hot reload failed; update saved for the next restart"
+    return 1
+  fi
+
+  if ! ports_ready "$pid" || ! controller_ready; then
+    log "Mihomo hot reload completed but one or more TCP/UDP listeners are unavailable"
+    return 1
+  fi
+
+  log "Hot-reloaded the running mihomo configuration"
+  return 0
+}
+
+sync_config_locked() {
+  local fetched candidate
+  LAST_SYNC_SOURCE="none"
+  fetched="$(/usr/bin/mktemp "${CACHE_DIR}/source.XXXXXX")" || return 1
+  candidate="$(/usr/bin/mktemp "${RUNTIME_DIR}/mihomo.XXXXXX")" || {
+    /bin/rm -f "$fetched"
+    return 1
+  }
+
+  if fetch_source "$fetched" && generate_and_validate "$fetched" "$candidate"; then
+    local runtime_changed=true
+    if [[ -r "$RUNTIME_CONFIG" ]] && /usr/bin/cmp -s "$candidate" "$RUNTIME_CONFIG"; then
+      runtime_changed=false
+    fi
+
+    /bin/mv -f "$fetched" "$CACHED_SOURCE"
+    if [[ "$runtime_changed" == true ]]; then
+      /bin/mv -f "$candidate" "$RUNTIME_CONFIG"
+    else
+      /bin/rm -f "$candidate"
+    fi
+    log "Remote VLESS configuration synchronized and validated"
+    LAST_SYNC_SOURCE="remote"
+
+    if [[ "$runtime_changed" == true ]] && mihomo_running; then
+      hot_reload_config || return 1
+    fi
+    return 0
+  fi
+
+  /bin/rm -f "$fetched" "$candidate"
+
+  if [[ -r "$CACHED_SOURCE" ]]; then
+    candidate="$(/usr/bin/mktemp "${RUNTIME_DIR}/mihomo.XXXXXX")" || return 1
+    if generate_and_validate "$CACHED_SOURCE" "$candidate"; then
+      local runtime_changed=true
+      if [[ -r "$RUNTIME_CONFIG" ]] && /usr/bin/cmp -s "$candidate" "$RUNTIME_CONFIG"; then
+        runtime_changed=false
+      fi
+      if [[ "$runtime_changed" == true ]]; then
+        /bin/mv -f "$candidate" "$RUNTIME_CONFIG"
+      else
+        /bin/rm -f "$candidate"
+      fi
+      log "Remote synchronization failed; using last-known-good cache"
+      LAST_SYNC_SOURCE="cache"
+
+      if [[ "$runtime_changed" == true ]] && mihomo_running; then
+        hot_reload_config || return 1
+      fi
+      return 0
+    fi
+    /bin/rm -f "$candidate"
+  fi
+
+  log "No valid VLESS configuration is available"
+  return 1
+}
+
+sync_config() {
+  acquire_lock "$SYNC_LOCK_FILE" "configuration synchronization lock" || return $?
+  sync_config_locked
+  local exit_code=$?
+  release_lock "$SYNC_LOCK_FILE"
+  return "$exit_code"
+}
+
+read_pid() {
+  [[ -r "$PID_FILE" ]] || return 1
+  local pid
+  pid="$(<"$PID_FILE")"
+  [[ "$pid" == <-> ]] || return 1
+  print -r -- "$pid"
+}
+
+mihomo_running() {
+  local pid
+  pid="$(read_pid)" || return 1
+  pid_belongs_to_mihomo "$pid"
+}
+
+pid_belongs_to_mihomo() {
+  local pid="$1"
+  /bin/kill -0 "$pid" 2>/dev/null || return 1
+  /bin/ps -p "$pid" -o command= 2>/dev/null | /usr/bin/grep -Fq -- "$RUNTIME_CONFIG"
+}
+
+tcp_port_owner() {
+  local port="$1"
+  /usr/sbin/lsof -nP -iTCP@127.0.0.1:"$port" -sTCP:LISTEN 2>/dev/null | /usr/bin/awk 'NR == 2 {print $1 " pid=" $2}'
+}
+
+udp_port_owner() {
+  local port="$1"
+  /usr/sbin/lsof -nP -iUDP@127.0.0.1:"$port" 2>/dev/null | /usr/bin/awk 'NR == 2 {print $1 " pid=" $2}'
+}
+
+tcp_port_ready_for_pid() {
+  local pid="$1"
+  local port="$2"
+  /usr/sbin/lsof -nP -a -p "$pid" -iTCP@127.0.0.1:"$port" -sTCP:LISTEN -t 2>/dev/null |
+    /usr/bin/grep -Fxq -- "$pid"
+}
+
+udp_port_ready_for_pid() {
+  local pid="$1"
+  local port="$2"
+  /usr/sbin/lsof -nP -a -p "$pid" -iUDP@127.0.0.1:"$port" -t 2>/dev/null |
+    /usr/bin/grep -Fxq -- "$pid"
+}
+
+ports_available() {
+  local port owner
+  local -a ports
+  ports=("${(@f)$(mapping_ports)}")
+  for port in "${ports[@]}"; do
+    owner="$(tcp_port_owner "$port")"
+    if [[ -n "$owner" ]]; then
+      log "Local TCP port ${port} is occupied by ${owner}; refusing to start"
+      return 1
+    fi
+    owner="$(udp_port_owner "$port")"
+    if [[ -n "$owner" ]]; then
+      log "Local UDP port ${port} is occupied by ${owner}; refusing to start"
+      return 1
+    fi
+  done
+  return 0
+}
+
+ports_ready() {
+  local pid="${1:-}"
+  [[ -n "$pid" ]] || pid="$(read_pid)" || return 1
+  pid_belongs_to_mihomo "$pid" || return 1
+
+  local port
+  local -a ports
+  ports=("${(@f)$(mapping_ports)}")
+  for port in "${ports[@]}"; do
+    tcp_port_ready_for_pid "$pid" "$port" || return 1
+    udp_port_ready_for_pid "$pid" "$port" || return 1
+  done
+  return 0
+}
+
+wait_for_ports() {
+  local pid="$1"
+  local attempt
+  for attempt in {1..25}; do
+    ports_ready "$pid" && controller_ready && return 0
+    /bin/sleep 0.1
+  done
+  return 1
+}
+
+bridge_ready() {
+  mihomo_running && ports_ready && controller_ready
+}
+
+periodic_sync_monitor() {
+  local mihomo_pid="$1"
+  validate_positive_integer "SYNC_INTERVAL_SECONDS" "$SYNC_INTERVAL_SECONDS" || return $?
+  validate_positive_integer "SYNC_RETRY_SECONDS" "$SYNC_RETRY_SECONDS" || return $?
+  validate_positive_integer "SYNC_POLL_SECONDS" "$SYNC_POLL_SECONDS" || return $?
+
+  local now
+  now="$(/bin/date +%s)"
+  local next_sync=$(( now + SYNC_INTERVAL_SECONDS ))
+  log "Periodic remote synchronization enabled: interval=${SYNC_INTERVAL_SECONDS}s, retry=${SYNC_RETRY_SECONDS}s"
+
+  while pid_belongs_to_mihomo "$mihomo_pid"; do
+    /bin/sleep "$SYNC_POLL_SECONDS"
+    pid_belongs_to_mihomo "$mihomo_pid" || break
+    now="$(/bin/date +%s)"
+    (( now >= next_sync )) || continue
+
+    if sync_config && [[ "$LAST_SYNC_SOURCE" == "remote" ]]; then
+      next_sync=$(( now + SYNC_INTERVAL_SECONDS ))
+      log "Next periodic remote synchronization is scheduled in ${SYNC_INTERVAL_SECONDS}s"
+    else
+      next_sync=$(( now + SYNC_RETRY_SECONDS ))
+      log "Periodic remote synchronization did not reach GitHub; retrying in ${SYNC_RETRY_SECONDS}s"
+    fi
+  done
+}
+
+wait_for_existing_mihomo() {
+  local pid
+  pid="$(read_pid)" || return 1
+  trap 'exit 0' TERM INT HUP
+  while pid_belongs_to_mihomo "$pid"; do
+    /bin/sleep 2
+  done
+  return 1
+}
+
+stop_owned_mihomo() {
+  local owned_pid="$1"
+  local current_pid
+  current_pid="$(read_pid 2>/dev/null || true)"
+
+  if [[ "$current_pid" != "$owned_pid" ]] || ! pid_belongs_to_mihomo "$owned_pid"; then
+    return 0
+  fi
+
+  /bin/kill "$owned_pid" 2>/dev/null || true
+  local attempt
+  for attempt in {1..20}; do
+    if ! /bin/kill -0 "$owned_pid" 2>/dev/null; then
+      /bin/rm -f "$PID_FILE"
+      /bin/rm -f "$CONTROLLER_SOCKET"
+      return 0
+    fi
+    /bin/sleep 0.05
+  done
+}
+
+start_or_attach() {
+  local node_id="$1"
+  launched_by_surge || {
+    log "Refusing a manual node start outside Surge external; use sync/status/check/diagnose instead"
+    return 77
+  }
+  valid_node_id "$node_id" || {
+    log "Unknown bridge node id: ${node_id}"
+    return 64
+  }
+
+  if bridge_ready; then
+    log "Reusing the existing mihomo process for ${node_id}"
+    wait_for_existing_mihomo
+    return $?
+  fi
+
+  if [[ -d "$STARTUP_LOCK_FILE" ]]; then
+    /bin/rmdir "$STARTUP_LOCK_FILE" 2>/dev/null || {
+      log "Startup lock path is an unexpected non-empty directory: ${STARTUP_LOCK_FILE}"
+      return 1
+    }
+  fi
+
+  local attempt
+  local startup_lock_acquired=false
+  for attempt in {1..300}; do
+    if /usr/bin/shlock -f "$STARTUP_LOCK_FILE" -p $$; then
+      startup_lock_acquired=true
+      break
+    fi
+    if bridge_ready; then
+      log "Attached to the shared mihomo process for ${node_id}"
+      wait_for_existing_mihomo
+      return $?
+    fi
+    /bin/sleep 0.1
+  done
+
+  if [[ "$startup_lock_acquired" != true ]]; then
+    log "Timed out waiting for the bridge startup lock"
+    return 75
+  fi
+
+  trap 'release_lock "$STARTUP_LOCK_FILE"' EXIT
+
+  if bridge_ready; then
+    release_lock "$STARTUP_LOCK_FILE"
+    trap - EXIT
+    wait_for_existing_mihomo
+    return $?
+  fi
+
+  if mihomo_running; then
+    local broken_pid
+    broken_pid="$(read_pid)"
+    log "Existing mihomo pid=${broken_pid} is missing a TCP/UDP listener or controller socket; stopping it safely"
+    /bin/kill "$broken_pid" 2>/dev/null || true
+    for attempt in {1..30}; do
+      pid_belongs_to_mihomo "$broken_pid" || break
+      /bin/sleep 0.1
+    done
+    if pid_belongs_to_mihomo "$broken_pid"; then
+      log "Existing mihomo pid=${broken_pid} did not stop"
+      return 1
+    fi
+  fi
+
+  /bin/rm -f "$PID_FILE"
+  /bin/rm -f "$CONTROLLER_SOCKET"
+  sync_config || return 1
+  ports_available || return 1
+
+  "$MIHOMO_BIN" -d "$DATA_DIR" -f "$RUNTIME_CONFIG" >> "$MIHOMO_LOG" 2>&1 &
+  local mihomo_pid=$!
+  print -r -- "$mihomo_pid" > "$PID_FILE"
+
+  if ! wait_for_ports "$mihomo_pid"; then
+    log "Mihomo did not open all fixed TCP/UDP listeners and the controller socket"
+    /bin/kill "$mihomo_pid" 2>/dev/null || true
+    /bin/rm -f "$PID_FILE"
+    return 1
+  fi
+
+  /bin/chmod 600 "$CONTROLLER_SOCKET" 2>/dev/null || true
+
+  log "Started shared mihomo pid=${mihomo_pid} for ${node_id}"
+  release_lock "$STARTUP_LOCK_FILE"
+  trap - EXIT
+
+  trap 'stop_owned_mihomo "$mihomo_pid"; exit 0' TERM INT HUP
+  periodic_sync_monitor "$mihomo_pid"
+  local monitor_exit_code=$?
+  wait "$mihomo_pid"
+  local exit_code=$?
+  if [[ "$(read_pid 2>/dev/null || true)" == "$mihomo_pid" ]]; then
+    /bin/rm -f "$PID_FILE"
+  fi
+  if (( monitor_exit_code != 0 )); then
+    return "$monitor_exit_code"
+  fi
+  return "$exit_code"
+}
+
+show_status() {
+  if mihomo_running; then
+    local pid
+    pid="$(read_pid)"
+    print -r -- "running pid=${pid}"
+    local port
+    local all_ready=true
+    local -a ports
+    ports=("${(@f)$(mapping_ports)}")
+    for port in "${ports[@]}"; do
+      if tcp_port_ready_for_pid "$pid" "$port" && udp_port_ready_for_pid "$pid" "$port"; then
+        print -r -- "port ${port}: TCP/UDP ready"
+      else
+        print -r -- "port ${port}: TCP/UDP unavailable"
+        all_ready=false
+      fi
+    done
+    if controller_ready; then
+      print -r -- "controller: ready"
+    else
+      print -r -- "controller: unavailable"
+      all_ready=false
+    fi
+    [[ "$all_ready" == true ]]
+    return $?
+  fi
+
+  print -r -- "stopped"
+  return 1
+}
+
+stop_bridge() {
+  local pid
+  pid="$(read_pid)" || {
+    /bin/rm -f "$PID_FILE"
+    print -r -- "already stopped"
+    return 0
+  }
+
+  if /bin/kill -0 "$pid" 2>/dev/null && ! pid_belongs_to_mihomo "$pid"; then
+    /bin/rm -f "$PID_FILE"
+    /bin/rm -f "$CONTROLLER_SOCKET"
+    print -r -- "removed stale PID file; no process was stopped"
+    return 0
+  fi
+
+  if pid_belongs_to_mihomo "$pid"; then
+    /bin/kill "$pid"
+    local attempt
+    for attempt in {1..30}; do
+      /bin/kill -0 "$pid" 2>/dev/null || break
+      /bin/sleep 0.1
+    done
+    if pid_belongs_to_mihomo "$pid"; then
+      print -r -- "mihomo did not stop within 3 seconds" >&2
+      return 1
+    fi
+  fi
+  /bin/rm -f "$PID_FILE"
+  /bin/rm -f "$CONTROLLER_SOCKET"
+  print -r -- "stopped"
+}
+
+show_version() {
+  if [[ -r "$VERSION_FILE" ]]; then
+    print -r -- "surge-vless-bridge $(<"$VERSION_FILE")"
+  else
+    print -r -- "surge-vless-bridge development"
+  fi
+}
+
+diagnose_bridge() {
+  show_version
+  print -r -- "architecture: $(/usr/bin/uname -m)"
+  print -r -- "install-root: ${INSTALL_ROOT}"
+  print -r -- "state-dir: ${STATE_DIR}"
+
+  if resolve_dependencies; then
+    print -r -- "mihomo: ${MIHOMO_BIN} ($("$MIHOMO_BIN" -v | /usr/bin/head -1))"
+    print -r -- "ruby: ${RUBY_BIN} ($("$RUBY_BIN" -v))"
+  else
+    print -r -- "dependencies: unavailable"
+  fi
+
+  if /usr/bin/security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" >/dev/null 2>&1; then
+    print -r -- "keychain-token: present"
+  else
+    print -r -- "keychain-token: missing"
+  fi
+
+  show_status || true
+
+  if [[ -r "$RUNTIME_CONFIG" && -n "$MIHOMO_BIN" && -x "$MIHOMO_BIN" ]]; then
+    if "$MIHOMO_BIN" -t -d "$DATA_DIR" -f "$RUNTIME_CONFIG" >/dev/null 2>&1; then
+      print -r -- "runtime-config: valid"
+    else
+      print -r -- "runtime-config: invalid"
+    fi
+  else
+    print -r -- "runtime-config: unavailable"
+  fi
+
+  local surge_cli='/Applications/Surge.app/Contents/Applications/surge-cli'
+  if [[ -x "$surge_cli" ]]; then
+    print -r -- "surge-cli: present"
+  else
+    print -r -- "surge-cli: missing"
+  fi
+}
+
+upgrade_bridge() {
+  local installer
+  installer="$(/usr/bin/mktemp /private/tmp/surge-vless-bridge-install.XXXXXX)" || return 1
+  if ! /usr/bin/curl --fail --silent --show-error --location \
+      --connect-timeout 5 --max-time 30 \
+      "${PROJECT_RAW_URL}/install.sh" --output "$installer"; then
+    /bin/rm -f "$installer"
+    return 1
+  fi
+  /bin/chmod 700 "$installer"
+  /bin/bash "$installer" --upgrade
+  local exit_code=$?
+  /bin/rm -f "$installer"
+  return "$exit_code"
+}
+
+uninstall_bridge() {
+  local uninstaller="${INSTALL_ROOT}/scripts/uninstall.sh"
+  [[ -x "$uninstaller" ]] || {
+    log "Uninstaller is missing: ${uninstaller}"
+    return 1
+  }
+  "$uninstaller" "$@"
+}
+
+command="${1:-}"
+case "$command" in
+  sync)
+    sync_config
+    ;;
+  check)
+    sync_config && "$MIHOMO_BIN" -t -d "$DATA_DIR" -f "$RUNTIME_CONFIG"
+    ;;
+  diagnose|doctor)
+    diagnose_bridge
+    ;;
+  upgrade)
+    upgrade_bridge
+    ;;
+  uninstall)
+    shift
+    uninstall_bridge "$@"
+    ;;
+  version|--version|-v)
+    show_version
+    ;;
+  status)
+    show_status
+    ;;
+  stop)
+    stop_bridge
+    ;;
+  "")
+    log "Usage: surge-vless-bridge NODE_ID|sync|check|status|stop|diagnose|upgrade|uninstall|version"
+    exit 64
+    ;;
+  *)
+    start_or_attach "$command"
+    ;;
+esac

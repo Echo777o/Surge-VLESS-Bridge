@@ -1,0 +1,127 @@
+#!/bin/zsh
+
+set -eu
+set -o pipefail
+umask 077
+
+PROJECT_ROOT="${0:A:h:h}"
+BRIDGE="${PROJECT_ROOT}/bin/surge-vless-bridge"
+FIXTURE="${PROJECT_ROOT}/tests/fixtures/source.yaml"
+TEST_ROOT="$(/usr/bin/mktemp -d /private/tmp/surge-vless-bridge-test.XXXXXX)"
+STATE_DIR="${TEST_ROOT}/state"
+MAPPING="${TEST_ROOT}/nodes.tsv"
+SOURCE="${TEST_ROOT}/source.yaml"
+
+/usr/bin/awk -F '\t' 'BEGIN{OFS="\t"} /^#/ {print; next} NF {$4=$4+1000; print}' \
+  "${PROJECT_ROOT}/config/nodes.tsv" > "$MAPPING"
+/bin/cp "$FIXTURE" "$SOURCE"
+/bin/mkdir -p "$STATE_DIR"
+print -r -- '999999' > "${STATE_DIR}/startup.lock"
+
+bridge_run() {
+  SURGE_VLESS_BRIDGE_ALLOW_MANUAL_START=1 \
+  SURGE_VLESS_BRIDGE_MAPPING_FILE="$MAPPING" \
+  SURGE_VLESS_BRIDGE_STATE_DIR="$STATE_DIR" \
+  SURGE_VLESS_BRIDGE_SOURCE_FILE="$SOURCE" \
+  SURGE_VLESS_BRIDGE_SYNC_INTERVAL_SECONDS=2 \
+  SURGE_VLESS_BRIDGE_SYNC_RETRY_SECONDS=1 \
+  SURGE_VLESS_BRIDGE_SYNC_POLL_SECONDS=1 \
+  "$BRIDGE" "$@"
+}
+
+cleanup() {
+  bridge_run stop >/dev/null 2>&1 || true
+  [[ -n "${udp_holder:-}" ]] && /bin/kill "$udp_holder" 2>/dev/null || true
+  [[ -n "${innocent_pid:-}" ]] && /bin/kill "$innocent_pid" 2>/dev/null || true
+  if [[ "$TEST_ROOT" == /private/tmp/surge-vless-bridge-test.* && -d "$TEST_ROOT" ]]; then
+    /bin/rm -rf -- "$TEST_ROOT"
+  fi
+}
+trap cleanup EXIT INT TERM
+
+bridge_run jp-dmit > "${TEST_ROOT}/owner.log" 2>&1 & owner_wrapper=$!
+bridge_run jp-kddi > "${TEST_ROOT}/attached-1.log" 2>&1 & attached_one=$!
+bridge_run hk-rfc-hkco > "${TEST_ROOT}/attached-2.log" 2>&1 & attached_two=$!
+
+ready=false
+for attempt in {1..100}; do
+  if bridge_run status >/dev/null 2>&1; then
+    ready=true
+    break
+  fi
+  /bin/sleep 0.1
+done
+[[ "$ready" == true ]] || {
+  print -r -- 'bridge did not become ready' >&2
+  exit 1
+}
+
+core_pid="$(<"${STATE_DIR}/mihomo.pid")"
+core_count="$(/usr/bin/pgrep -f "/mihomo.*${STATE_DIR}/runtime/mihomo.yaml" | /usr/bin/wc -l | /usr/bin/tr -d ' ')"
+[[ "$core_count" == 1 ]] || {
+  print -r -- "expected one mihomo process, got ${core_count}" >&2
+  exit 1
+}
+
+/usr/bin/ruby -ryaml -e '
+Encoding.default_external = Encoding::UTF_8
+Encoding.default_internal = Encoding::UTF_8
+path = ARGV.fetch(0)
+data = YAML.safe_load(File.read(path, encoding: "UTF-8"), aliases: true)
+proxy = data.fetch("proxies").first
+proxy["client-fingerprint"] = proxy["client-fingerprint"] == "firefox" ? "chrome" : "firefox"
+File.write(path, YAML.dump(data), mode: "w:UTF-8")
+' "$SOURCE"
+
+auto_updated=false
+for attempt in {1..15}; do
+  if /usr/bin/grep -Fq 'Hot-reloaded the running mihomo configuration' "${STATE_DIR}/logs/bridge.log"; then
+    auto_updated=true
+    break
+  fi
+  /bin/sleep 1
+done
+[[ "$auto_updated" == true ]] || {
+  print -r -- 'periodic hot reload did not occur' >&2
+  exit 1
+}
+[[ "$(<"${STATE_DIR}/mihomo.pid")" == "$core_pid" ]] || {
+  print -r -- 'mihomo PID changed during hot reload' >&2
+  exit 1
+}
+
+bridge_run stop >/dev/null
+wait "$owner_wrapper" 2>/dev/null || true
+wait "$attached_one" 2>/dev/null || true
+wait "$attached_two" 2>/dev/null || true
+
+/bin/sleep 30 & innocent_pid=$!
+print -r -- "$innocent_pid" > "${STATE_DIR}/mihomo.pid"
+bridge_run stop >/dev/null
+/bin/kill -0 "$innocent_pid"
+/bin/kill "$innocent_pid"
+wait "$innocent_pid" 2>/dev/null || true
+innocent_pid=''
+
+first_port="$(/usr/bin/awk -F '\t' '!/^#/ && NF {print $4; exit}' "$MAPPING")"
+/usr/bin/ruby -rsocket -e 'socket = UDPSocket.new; socket.bind("127.0.0.1", ARGV[0].to_i); sleep' \
+  "$first_port" &
+udp_holder=$!
+for attempt in {1..30}; do
+  /usr/sbin/lsof -nP -iUDP@127.0.0.1:"$first_port" -t >/dev/null 2>&1 && break
+  /bin/sleep 0.1
+done
+
+set +e
+bridge_run jp-dmit > "${TEST_ROOT}/udp-conflict.log" 2>&1
+udp_exit=$?
+set -e
+[[ "$udp_exit" != 0 ]]
+/usr/bin/grep -Fq "Local UDP port ${first_port} is occupied" "${TEST_ROOT}/udp-conflict.log"
+/bin/kill "$udp_holder"
+wait "$udp_holder" 2>/dev/null || true
+udp_holder=''
+
+cleanup
+trap - EXIT INT TERM
+print -r -- "bridge integration test passed (core pid ${core_pid})"

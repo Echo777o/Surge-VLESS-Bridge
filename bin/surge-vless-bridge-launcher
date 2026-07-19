@@ -1,0 +1,12 @@
+#!/bin/zsh
+
+set -u
+
+bridge="${HOME}/Library/Application Support/Surge/VLESS Bridge/bin/surge-vless-bridge"
+
+if [[ ! -x "$bridge" ]]; then
+  print -r -- "Surge VLESS Bridge is not installed at: ${bridge}" >&2
+  exit 69
+fi
+
+exec "$bridge" "$@"
