@@ -19,6 +19,7 @@ MODE="install"
 INSTALL_PROFILE=true
 SOURCE_ROOT="${SURGE_VLESS_BRIDGE_SOURCE_DIR:-}"
 TEMP_ROOT=""
+PROFILE_TEMP_ROOT=""
 BREW_BIN=""
 
 say() {
@@ -34,6 +35,9 @@ cleanup() {
   if [[ -n "$TEMP_ROOT" && -d "$TEMP_ROOT" ]]; then
     rm -rf -- "$TEMP_ROOT"
   fi
+  if [[ -n "$PROFILE_TEMP_ROOT" && -d "$PROFILE_TEMP_ROOT" ]]; then
+    rm -rf -- "$PROFILE_TEMP_ROOT"
+  fi
 }
 trap cleanup EXIT
 
@@ -42,7 +46,7 @@ usage() {
 Usage: install.sh [--upgrade] [--no-profile] [--source DIR]
 
   --upgrade      Upgrade an existing installation.
-  --no-profile   Do not prepare or switch the local Surge profile.
+  --no-profile   Do not install or switch the managed Surge profile.
   --source DIR   Install from a local project checkout (for development).
 EOF
 }
@@ -170,7 +174,7 @@ validate_source_tree() {
     bin/surge-vless-bridge-launcher \
     lib/generate_mihomo.rb \
     lib/log_writer.rb \
-    lib/prepare_profile.rb \
+    lib/extract_mapping.rb \
     scripts/uninstall.sh \
     VERSION; do
     [[ -f "${SOURCE_ROOT}/${required}" ]] || die "source file is missing: ${required}"
@@ -207,7 +211,8 @@ install_project_files() {
   /usr/bin/install -m 755 "${SOURCE_ROOT}/bin/surge-vless-bridge" "${INSTALL_ROOT}/bin/surge-vless-bridge"
   /usr/bin/install -m 600 "${SOURCE_ROOT}/lib/generate_mihomo.rb" "${INSTALL_ROOT}/lib/generate_mihomo.rb"
   /usr/bin/install -m 600 "${SOURCE_ROOT}/lib/log_writer.rb" "${INSTALL_ROOT}/lib/log_writer.rb"
-  /usr/bin/install -m 600 "${SOURCE_ROOT}/lib/prepare_profile.rb" "${INSTALL_ROOT}/lib/prepare_profile.rb"
+  /usr/bin/install -m 600 "${SOURCE_ROOT}/lib/extract_mapping.rb" "${INSTALL_ROOT}/lib/extract_mapping.rb"
+  /bin/rm -f "${INSTALL_ROOT}/lib/prepare_profile.rb"
   /usr/bin/install -m 755 "${SOURCE_ROOT}/install.sh" "${INSTALL_ROOT}/install.sh"
   /usr/bin/install -m 755 "${SOURCE_ROOT}/scripts/uninstall.sh" "${INSTALL_ROOT}/scripts/uninstall.sh"
   /usr/bin/install -m 600 "${SOURCE_ROOT}/VERSION" "${INSTALL_ROOT}/VERSION"
@@ -266,22 +271,47 @@ ensure_keychain_token() {
   say "Stored the GitHub token in macOS Keychain"
 }
 
-prepare_and_install_profile() {
+install_managed_profile() {
   [[ "$INSTALL_PROFILE" == true ]] || return 0
   [[ -x "$SURGE_CLI" ]] || {
-    say "Surge is not installed; skipping prepared profile installation"
+    say "Surge is not installed; skipping managed profile installation"
     return 0
   }
 
-  say "Preparing dynamic Bridge policies and validating the private VLESS source"
-  SURGE_VLESS_BRIDGE_MANAGED_PROFILE_URL="$MANAGED_PROFILE_URL" \
-    SURGE_VLESS_BRIDGE_PROFILE_PATH="$PROFILE_PATH" \
-    "$LAUNCHER_PATH" prepare
+  local profile_tmp mapping_tmp
+  PROFILE_TEMP_ROOT="$(mktemp -d /private/tmp/surge-vless-profile.XXXXXX)"
+  profile_tmp="${PROFILE_TEMP_ROOT}/profile.conf"
+  mapping_tmp="${PROFILE_TEMP_ROOT}/nodes.tsv"
+  say "Downloading and validating the managed Surge profile"
+  /usr/bin/curl --fail --silent --show-error --location \
+    --connect-timeout 5 --max-time 30 \
+    "$MANAGED_PROFILE_URL" --output "$profile_tmp"
+  /usr/bin/grep -Eq '^#!MANAGED-CONFIG[[:space:]]+' "$profile_tmp" ||
+    die "remote Surge profile is not fully managed"
+  "$SURGE_CLI" --check "$profile_tmp" >/dev/null || die "Surge rejected the managed profile"
+  /usr/bin/ruby "${SOURCE_ROOT}/lib/extract_mapping.rb" \
+    "$profile_tmp" "$mapping_tmp" /usr/local/bin/surge-vless-bridge >/dev/null ||
+    die "managed profile has invalid Bridge policies"
+
+  /bin/mkdir -p "$PROFILE_DIR"
+  if [[ -f "$PROFILE_PATH" ]]; then
+    /bin/cp -p "$PROFILE_PATH" "${PROFILE_PATH}.backup"
+  fi
+  /usr/bin/install -m 600 "$profile_tmp" "$PROFILE_PATH"
+  rm -rf -- "$PROFILE_TEMP_ROOT"
+  PROFILE_TEMP_ROOT=""
 
   local profile_name
   profile_name="$(basename "$PROFILE_PATH" .conf)"
   "$SURGE_CLI" switch-profile "$profile_name" >/dev/null
-  say "Installed and activated prepared profile: ${PROFILE_PATH}"
+  if ! "$LAUNCHER_PATH" check >/dev/null; then
+    if [[ -f "${PROFILE_PATH}.backup" ]]; then
+      /bin/cp -p "${PROFILE_PATH}.backup" "$PROFILE_PATH"
+      "$SURGE_CLI" switch-profile "$profile_name" >/dev/null || true
+    fi
+    die "managed profile or private VLESS source validation failed; restored the previous profile"
+  fi
+  say "Installed and activated fully managed profile: ${PROFILE_PATH}"
 }
 
 main() {
@@ -292,7 +322,7 @@ main() {
   install_project_files
   migrate_error_only_logs
   ensure_keychain_token
-  prepare_and_install_profile
+  install_managed_profile
   say "Installation complete"
   "$LAUNCHER_PATH" version
   say "Run 'surge-vless-bridge diagnose' for a health report"

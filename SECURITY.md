@@ -9,7 +9,7 @@ the private `Echo777o/Loon_Scripts` repository.
   read-only Contents permission.
 - The installer stores the token in macOS Keychain. The bridge has no plaintext
   token-file fallback.
-- The prepared local Surge profile and dynamic mapping use mode `600`; the
+- The managed local Surge profile and dynamic mapping use mode `600`; the
   complete remote profile is never copied into Bridge logs.
 - The mihomo controller uses an owner-only Unix socket. No TCP controller port
   is opened.

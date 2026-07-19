@@ -46,7 +46,7 @@ fi
 
 if [[ "$DRY_RUN" == true ]]; then
   printf 'Would stop Bridge, remove %s, and move %s to Trash.\n' "$LAUNCHER_PATH" "$INSTALL_ROOT"
-  [[ "$PURGE" == true ]] && printf 'Would also remove the prepared profile and Keychain token.\n'
+  [[ "$PURGE" == true ]] && printf 'Would also remove the managed profile and Keychain token.\n'
   exit 0
 fi
 
@@ -75,7 +75,7 @@ if [[ "$PURGE" == true ]]; then
   fi
   /usr/bin/security delete-generic-password \
     -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" >/dev/null 2>&1 || true
-  printf 'Removed the prepared profile and Keychain token.\n'
+  printf 'Removed the managed profile and Keychain token.\n'
 else
-  printf 'The prepared profile and Keychain token were preserved. Use --purge to remove them.\n'
+  printf 'The managed profile and Keychain token were preserved. Use --purge to remove them.\n'
 fi

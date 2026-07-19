@@ -1,16 +1,10 @@
 # encoding: UTF-8
 
-require "socket"
-
 Encoding.default_external = Encoding::UTF_8
 Encoding.default_internal = Encoding::UTF_8
 
-source_path, profile_output_path, mapping_output_path, launcher_path, port_min_arg, port_max_arg = ARGV
-abort "usage: prepare_profile.rb SOURCE_PROFILE OUTPUT_PROFILE OUTPUT_MAPPING LAUNCHER PORT_MIN PORT_MAX" unless port_max_arg
-
-port_min = Integer(port_min_arg, 10)
-port_max = Integer(port_max_arg, 10)
-abort "invalid allocation range" unless port_min.between?(1024, 65_535) && port_max.between?(port_min, 65_535)
+source_path, mapping_output_path, launcher_path = ARGV
+abort "usage: extract_mapping.rb SURGE_PROFILE OUTPUT_MAPPING LAUNCHER" unless launcher_path
 
 max_profile_bytes = 4 * 1024 * 1024
 abort "Surge profile is larger than #{max_profile_bytes} bytes" if File.size(source_path) > max_profile_bytes
@@ -63,36 +57,10 @@ def safe_text!(label, value)
   abort "#{label} contains a tab" if value.include?("\t")
 end
 
-test_occupied = ENV.fetch("SURGE_VLESS_BRIDGE_TEST_OCCUPIED_PORTS", "")
-  .split(",")
-  .reject(&:empty?)
-  .map { |value| Integer(value, 10) }
-test_assume_free = ENV.fetch("SURGE_VLESS_BRIDGE_TEST_ASSUME_FREE", "0") == "1"
-
-def port_available?(port, test_occupied, test_assume_free)
-  return false if test_occupied.include?(port)
-  return true if test_assume_free
-
-  tcp = nil
-  udp = nil
-  begin
-    tcp = TCPServer.new("127.0.0.1", port)
-    udp = UDPSocket.new
-    udp.bind("127.0.0.1", port)
-    true
-  rescue SystemCallError
-    false
-  ensure
-    udp.close if udp
-    tcp.close if tcp
-  end
-end
-
-lines = File.readlines(source_path, chomp: true, encoding: "UTF-8")
 section = nil
 entries = []
 
-lines.each_with_index do |line, index|
+File.readlines(source_path, chomp: true, encoding: "UTF-8").each do |line|
   stripped = line.strip
   if (match = stripped.match(/\A\[([^\]]+)\]\z/))
     section = match[1]
@@ -106,14 +74,14 @@ lines.each_with_index do |line, index|
   fields = split_fields(rhs)
   next unless fields.first.to_s.casecmp("external").zero?
 
-  parsed = fields.each_with_index.each_with_object([]) do |(field, field_index), values|
+  parsed = fields.each_with_object([]) do |field, values|
     pair = assignment(field)
-    values << [pair[0], pair[1], field_index] if pair
+    values << pair if pair
   end
-  exec_value = parsed.find { |key, _value, _index| key == "exec" }
+  exec_value = parsed.find { |key, _value| key == "exec" }
   next unless exec_value && unquote(exec_value[1]) == launcher_path
 
-  args = parsed.select { |key, _value, _index| key == "args" }.map { |_key, value, _index| unquote(value) }
+  args = parsed.select { |key, _value| key == "args" }.map { |_key, value| unquote(value) }
   abort "Bridge policy #{policy_name.inspect} must provide ID and source name as two args" if args.length < 2
 
   node_id = args[0]
@@ -123,23 +91,20 @@ lines.each_with_index do |line, index|
   safe_text!("VLESS source name", source_name)
   abort "invalid Bridge ID: #{node_id}" unless node_id.match?(/\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z/)
 
-  port_fields = parsed.select { |key, _value, _index| key == "local-port" }
+  port_fields = parsed.select { |key, _value| key == "local-port" }
   abort "Bridge policy #{policy_name.inspect} must have exactly one local-port" unless port_fields.length == 1
-  preferred_port = Integer(unquote(port_fields[0][1]), 10)
-  abort "invalid local-port for #{policy_name.inspect}" unless preferred_port.between?(1024, 65_535)
+  local_port = Integer(unquote(port_fields[0][1]), 10)
+  abort "invalid local-port for #{policy_name.inspect}" unless local_port.between?(1024, 65_535)
 
-  address_field = parsed.find { |key, _value, _index| key == "addresses" }
+  address_field = parsed.find { |key, _value| key == "addresses" }
   address = address_field ? unquote(address_field[1]) : ""
   safe_text!("Bridge address", address) unless address.empty?
 
   entries << {
-    line_index: index,
-    fields: fields,
-    port_field_index: port_fields[0][2],
     policy_name: policy_name,
     node_id: node_id,
     source_name: source_name,
-    preferred_port: preferred_port,
+    local_port: local_port,
     address: address
   }
 end
@@ -150,40 +115,11 @@ abort "Surge profile has too many Bridge external policies" if entries.length > 
 {
   "Bridge ID" => entries.map { |entry| entry[:node_id] },
   "Surge policy name" => entries.map { |entry| entry[:policy_name] },
-  "VLESS source name" => entries.map { |entry| entry[:source_name] }
+  "VLESS source name" => entries.map { |entry| entry[:source_name] },
+  "local-port" => entries.map { |entry| entry[:local_port] }
 }.each do |label, values|
   abort "duplicate #{label}" unless values.uniq.length == values.length
 end
-
-allocated = {}
-entries.each do |entry|
-  preferred = entry[:preferred_port]
-  if !allocated.key?(preferred) && port_available?(preferred, test_occupied, test_assume_free)
-    allocated[preferred] = true
-    entry[:selected_port] = preferred
-  end
-end
-
-entries.each do |entry|
-  next if entry[:selected_port]
-  selected = (port_min..port_max).find do |candidate|
-    !allocated.key?(candidate) && port_available?(candidate, test_occupied, test_assume_free)
-  end
-  abort "no free TCP/UDP port is available in #{port_min}-#{port_max}" unless selected
-  allocated[selected] = true
-  entry[:selected_port] = selected
-end
-
-entries.each do |entry|
-  selected = entry[:selected_port]
-  entry[:fields][entry[:port_field_index]] = "local-port = #{selected}"
-  lines[entry[:line_index]] = "#{entry[:policy_name]} = #{entry[:fields].join(', ')}"
-end
-
-lines.reject! { |line| line.lstrip.start_with?("#!MANAGED-CONFIG") }
-lines.unshift("# Prepared locally by surge-vless-bridge; run prepare to refresh the remote profile.")
-
-File.write(profile_output_path, lines.join("\n") + "\n", mode: "w:UTF-8")
 
 mapping_lines = ["# id\tsource_name\tsurge_name\tlocal_port\taddress"]
 entries.each do |entry|
@@ -191,14 +127,10 @@ entries.each do |entry|
     entry[:node_id],
     entry[:source_name],
     entry[:policy_name],
-    entry[:selected_port],
+    entry[:local_port],
     entry[:address]
   ].join("\t")
 end
 File.write(mapping_output_path, mapping_lines.join("\n") + "\n", mode: "w:UTF-8")
 
-entries.each do |entry|
-  next if entry[:selected_port] == entry[:preferred_port]
-  puts "port-adjusted: #{entry[:policy_name]} #{entry[:preferred_port]} -> #{entry[:selected_port]}"
-end
-puts "prepared-nodes: #{entries.length}"
+puts "mapped-nodes: #{entries.length}"

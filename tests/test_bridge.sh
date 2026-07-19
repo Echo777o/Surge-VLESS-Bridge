@@ -8,10 +8,9 @@ PROJECT_ROOT="${0:A:h:h}"
 BRIDGE="${PROJECT_ROOT}/bin/surge-vless-bridge"
 FIXTURE="${PROJECT_ROOT}/tests/fixtures/source.yaml"
 PROFILE_FIXTURE="${PROJECT_ROOT}/tests/fixtures/surge.conf"
-PREPARE_HELPER="${PROJECT_ROOT}/lib/prepare_profile.rb"
 TEST_ROOT="$(/usr/bin/mktemp -d /private/tmp/surge-vless-bridge-test.XXXXXX)"
 STATE_DIR="${TEST_ROOT}/state"
-MAPPING="${TEST_ROOT}/nodes.tsv"
+MAPPING="${STATE_DIR}/config/nodes.tsv"
 SOURCE="${TEST_ROOT}/source.yaml"
 PROFILE="${TEST_ROOT}/surge.conf"
 
@@ -20,9 +19,6 @@ content = File.read(ARGV.fetch(0), encoding: "UTF-8")
 content.gsub!(/(local-port\s*=\s*)(\d+)/) { "#{Regexp.last_match(1)}#{Regexp.last_match(2).to_i + 1000}" }
 File.write(ARGV.fetch(1), content, mode: "w:UTF-8")
 ' "$PROFILE_FIXTURE" "$PROFILE"
-SURGE_VLESS_BRIDGE_TEST_ASSUME_FREE=1 /usr/bin/ruby "$PREPARE_HELPER" \
-  "$PROFILE" "${TEST_ROOT}/prepared.conf" "$MAPPING" \
-  /usr/local/bin/surge-vless-bridge 18891 19999 >/dev/null
 /bin/cp "$FIXTURE" "$SOURCE"
 /bin/mkdir -p "$STATE_DIR"
 print -r -- '999999' > "${STATE_DIR}/startup.lock"
@@ -31,6 +27,7 @@ bridge_run() {
   SURGE_VLESS_BRIDGE_ALLOW_MANUAL_START=1 \
   SURGE_VLESS_BRIDGE_MAPPING_FILE="$MAPPING" \
   SURGE_VLESS_BRIDGE_STATE_DIR="$STATE_DIR" \
+  SURGE_VLESS_BRIDGE_ACTIVE_PROFILE_FILE="$PROFILE" \
   SURGE_VLESS_BRIDGE_SOURCE_FILE="$SOURCE" \
   SURGE_VLESS_BRIDGE_SYNC_INTERVAL_SECONDS=2 \
   SURGE_VLESS_BRIDGE_SYNC_RETRY_SECONDS=1 \
@@ -106,6 +103,29 @@ bridge_run stop >/dev/null
 wait "$owner_wrapper" 2>/dev/null || true
 wait "$attached_one" 2>/dev/null || true
 wait "$attached_two" 2>/dev/null || true
+
+/usr/bin/ruby -e '
+lines = File.readlines(ARGV.fetch(0), encoding: "UTF-8")
+lines.reject! { |line| line.include?(%q{args = "hk-rfc-hkco"}) }
+File.write(ARGV.fetch(0), lines.join, mode: "w:UTF-8")
+' "$PROFILE"
+bridge_run jp-dmit > "${TEST_ROOT}/managed-restart.log" 2>&1 & managed_wrapper=$!
+managed_ready=false
+for attempt in {1..100}; do
+  if bridge_run status >/dev/null 2>&1; then
+    managed_ready=true
+    break
+  fi
+  /bin/sleep 0.1
+done
+[[ "$managed_ready" == true ]]
+mapping_count="$(/usr/bin/awk -F '\t' '!/^#/ && NF {count++} END {print count+0}' "$MAPPING")"
+[[ "$mapping_count" == 8 ]] || {
+  print -r -- "managed restart did not rebuild the mapping: ${mapping_count}" >&2
+  exit 1
+}
+bridge_run stop >/dev/null
+wait "$managed_wrapper" 2>/dev/null || true
 
 /bin/sleep 30 & innocent_pid=$!
 print -r -- "$innocent_pid" > "${STATE_DIR}/mihomo.pid"
