@@ -5,8 +5,8 @@
 
 ## 一键安装
 
-要求：macOS、Surge Mac，以及能够读取私有 `Echo777o/Loon_Scripts` 仓库的
-Fine-grained GitHub token。安装器会检查 Homebrew、mihomo 和 Ruby；缺失的
+要求：macOS、Surge Mac，以及能够读取远程 VLESS 节点源的 Fine-grained
+GitHub token。安装器会检查 Homebrew、mihomo 和 Ruby；缺失的
 依赖会交互式安装。
 
 ```bash
