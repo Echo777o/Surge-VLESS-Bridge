@@ -2,27 +2,36 @@
 
 set -u
 set -o pipefail
-setopt NO_BG_NICE
+setopt NO_BG_NICE LOCAL_TRAPS
 umask 077
 
 SCRIPT_DIR="${0:A:h}"
 INSTALL_ROOT="${SCRIPT_DIR:h}"
 VERSION_FILE="${INSTALL_ROOT}/VERSION"
-MAPPING_FILE="${SURGE_VLESS_BRIDGE_MAPPING_FILE:-${INSTALL_ROOT}/config/nodes.tsv}"
+PREPARE_HELPER="${SURGE_VLESS_BRIDGE_PREPARE_HELPER:-${INSTALL_ROOT}/lib/prepare_profile.rb}"
+LOG_WRITER="${SURGE_VLESS_BRIDGE_LOG_WRITER:-${INSTALL_ROOT}/lib/log_writer.rb}"
 GENERATOR="${SURGE_VLESS_BRIDGE_GENERATOR:-${INSTALL_ROOT}/lib/generate_mihomo.rb}"
 STATE_DIR="${SURGE_VLESS_BRIDGE_STATE_DIR:-${INSTALL_ROOT}/state}"
 CACHE_DIR="${STATE_DIR}/cache"
 RUNTIME_DIR="${STATE_DIR}/runtime"
 DATA_DIR="${STATE_DIR}/mihomo-data"
 LOG_DIR="${STATE_DIR}/logs"
+MAPPING_DIR="${STATE_DIR}/config"
+MAPPING_FILE="${SURGE_VLESS_BRIDGE_MAPPING_FILE:-${MAPPING_DIR}/nodes.tsv}"
 STARTUP_LOCK_FILE="${STATE_DIR}/startup.lock"
 SYNC_LOCK_FILE="${STATE_DIR}/sync.lock"
+PREPARE_LOCK_FILE="${STATE_DIR}/prepare.lock"
+PREPARE_MARKER="${STATE_DIR}/prepare.incomplete"
 PID_FILE="${STATE_DIR}/mihomo.pid"
 RUNTIME_CONFIG="${RUNTIME_DIR}/mihomo.yaml"
 CACHED_SOURCE="${CACHE_DIR}/source.yaml"
 CONTROLLER_SOCKET="${STATE_DIR}/mihomo.sock"
 MIHOMO_LOG="${LOG_DIR}/mihomo.log"
 BRIDGE_LOG="${LOG_DIR}/bridge.log"
+VALIDATION_LOG="${LOG_DIR}/validation.log"
+LOG_LOCK_FILE="${LOG_DIR}/rotation.lock"
+LOG_MAX_BYTES=2097152
+LOG_BACKUPS=3
 
 MIHOMO_BIN="${SURGE_VLESS_BRIDGE_MIHOMO_BIN:-}"
 RUBY_BIN="${SURGE_VLESS_BRIDGE_RUBY_BIN:-}"
@@ -35,17 +44,87 @@ SYNC_RETRY_SECONDS="${SURGE_VLESS_BRIDGE_SYNC_RETRY_SECONDS:-900}"
 SYNC_POLL_SECONDS="${SURGE_VLESS_BRIDGE_SYNC_POLL_SECONDS:-5}"
 LAST_SYNC_SOURCE="none"
 PROJECT_RAW_URL="${SURGE_VLESS_BRIDGE_PROJECT_RAW_URL:-https://raw.githubusercontent.com/Echo777o/Surge-VLESS-Bridge/main}"
+REMOTE_PROFILE_URL="${SURGE_VLESS_BRIDGE_MANAGED_PROFILE_URL:-https://sub.calxx.com/surge}"
+PROFILE_SOURCE_FILE="${SURGE_VLESS_BRIDGE_PROFILE_SOURCE_FILE:-}"
+PROFILE_PATH="${SURGE_VLESS_BRIDGE_PROFILE_PATH:-${HOME}/Library/Application Support/Surge/Profiles/surge-vless-bridge.conf}"
+SURGE_CLI="${SURGE_VLESS_BRIDGE_SURGE_CLI:-/Applications/Surge.app/Contents/Applications/surge-cli}"
+PORT_MIN="${SURGE_VLESS_BRIDGE_PORT_MIN:-17891}"
+PORT_MAX="${SURGE_VLESS_BRIDGE_PORT_MAX:-18999}"
 
-mkdir -p "$CACHE_DIR" "$RUNTIME_DIR" "$DATA_DIR" "$LOG_DIR"
+mkdir -p "$CACHE_DIR" "$RUNTIME_DIR" "$DATA_DIR" "$LOG_DIR" "$MAPPING_DIR"
 
 timestamp() {
   /bin/date '+%Y-%m-%d %H:%M:%S'
 }
 
-log() {
+acquire_log_lock() {
+  local attempt
+  for attempt in {1..20}; do
+    /usr/bin/shlock -f "$LOG_LOCK_FILE" -p $$ && return 0
+    /bin/sleep 0.05
+  done
+  return 1
+}
+
+release_log_lock() {
+  [[ -r "$LOG_LOCK_FILE" && "$(<"$LOG_LOCK_FILE")" == "$$" ]] || return 0
+  /bin/rm -f "$LOG_LOCK_FILE"
+}
+
+rotate_log_locked() {
+  local path="$1"
+  local index
+  /bin/rm -f "${path}.${LOG_BACKUPS}"
+  for (( index = LOG_BACKUPS - 1; index >= 1; index-- )); do
+    [[ -f "${path}.${index}" ]] && /bin/mv -f "${path}.${index}" "${path}.$(( index + 1 ))"
+  done
+  if [[ -f "$path" ]]; then
+    /usr/bin/tail -c "$LOG_MAX_BYTES" "$path" > "${path}.1.new"
+    /bin/chmod 600 "${path}.1.new" 2>/dev/null || true
+    /bin/mv -f "${path}.1.new" "${path}.1"
+    : > "$path"
+    /bin/chmod 600 "$path" 2>/dev/null || true
+  fi
+}
+
+append_error_file() {
+  local path="$1"
+  local source="$2"
+  [[ -s "$source" ]] || return 0
+  local chunk
+  chunk="$(/usr/bin/mktemp "${LOG_DIR}/error.XXXXXX")" || return 1
+  /usr/bin/tail -c "$LOG_MAX_BYTES" "$source" > "$chunk"
+  local current_size chunk_size
+  chunk_size="$(/usr/bin/stat -f '%z' "$chunk" 2>/dev/null || print 0)"
+  acquire_log_lock || {
+    /bin/rm -f "$chunk"
+    return 1
+  }
+  current_size="$(/usr/bin/stat -f '%z' "$path" 2>/dev/null || print 0)"
+  if (( current_size + chunk_size > LOG_MAX_BYTES )); then
+    rotate_log_locked "$path"
+  fi
+  /bin/cat "$chunk" >> "$path"
+  /bin/chmod 600 "$path" 2>/dev/null || true
+  release_log_lock
+  /bin/rm -f "$chunk"
+}
+
+log_error() {
   local message="$*"
-  print -r -- "[$(timestamp)] ${message}" >> "$BRIDGE_LOG"
-  print -r -- "${message}" >&2
+  local record="[$(timestamp)] ERROR ${message}"
+  local current_size record_size
+  record_size="$(print -rn -- "${record}\n" | /usr/bin/wc -c | /usr/bin/tr -d ' ')"
+  if acquire_log_lock; then
+    current_size="$(/usr/bin/stat -f '%z' "$BRIDGE_LOG" 2>/dev/null || print 0)"
+    if (( current_size + record_size > LOG_MAX_BYTES )); then
+      rotate_log_locked "$BRIDGE_LOG"
+    fi
+    print -r -- "$record" >> "$BRIDGE_LOG"
+    /bin/chmod 600 "$BRIDGE_LOG" 2>/dev/null || true
+    release_log_lock
+  fi
+  print -r -- "$message" >&2
 }
 
 resolve_dependencies() {
@@ -69,11 +148,11 @@ resolve_dependencies() {
   fi
 
   [[ -n "$MIHOMO_BIN" && -x "$MIHOMO_BIN" ]] || {
-    log "mihomo was not found; run surge-vless-bridge upgrade or reinstall"
+    log_error "mihomo was not found; run surge-vless-bridge upgrade or reinstall"
     return 69
   }
   [[ -n "$RUBY_BIN" && -x "$RUBY_BIN" ]] || {
-    log "Ruby was not found; run surge-vless-bridge upgrade or reinstall"
+    log_error "Ruby was not found; run surge-vless-bridge upgrade or reinstall"
     return 69
   }
 }
@@ -91,11 +170,22 @@ valid_node_id() {
   mapping_ids | /usr/bin/grep -Fxq -- "$requested"
 }
 
+require_prepared_mapping() {
+  if [[ -e "$PREPARE_MARKER" ]]; then
+    log_error "The previous profile preparation did not finish; run surge-vless-bridge prepare again"
+    return 75
+  fi
+  if [[ ! -s "$MAPPING_FILE" ]]; then
+    log_error "Dynamic Bridge mapping is missing; run surge-vless-bridge prepare and restart Surge"
+    return 66
+  fi
+}
+
 validate_positive_integer() {
   local name="$1"
   local value="$2"
   if [[ "$value" != <-> ]] || (( value <= 0 )); then
-    log "${name} must be a positive integer, got: ${value}"
+    log_error "${name} must be a positive integer, got: ${value}"
     return 64
   fi
 }
@@ -133,36 +223,57 @@ fetch_source() {
   local destination="$1"
 
   if [[ -n "$SOURCE_FILE" ]]; then
-    /bin/cp "$SOURCE_FILE" "$destination"
+    /bin/cp "$SOURCE_FILE" "$destination" || {
+      log_error "Failed to copy the local VLESS source fixture"
+      return 1
+    }
     return 0
   fi
 
   local token
   token="$(read_token)" || {
-    log "No GitHub token found in Keychain service ${KEYCHAIN_SERVICE} for account ${KEYCHAIN_ACCOUNT}"
+    log_error "No GitHub token found in Keychain service ${KEYCHAIN_SERVICE} for account ${KEYCHAIN_ACCOUNT}"
     return 1
   }
 
-  /usr/bin/printf 'header = "Authorization: Bearer %s"\n' "$token" |
+  local fetch_error
+  fetch_error="$(/usr/bin/mktemp "${LOG_DIR}/fetch.XXXXXX")" || return 1
+  if /usr/bin/printf 'header = "Authorization: Bearer %s"\n' "$token" |
     /usr/bin/curl --config - --location --fail --silent --show-error \
       --connect-timeout 3 --max-time 8 \
       --retry 1 --retry-delay 0 --retry-all-errors --retry-max-time 10 \
       --header 'Accept: application/vnd.github.raw+json' \
       --header 'X-GitHub-Api-Version: 2022-11-28' \
-      "$SOURCE_URL" --output "$destination"
+      "$SOURCE_URL" --output "$destination" 2> "$fetch_error"; then
+    /bin/rm -f "$fetch_error"
+    return 0
+  fi
+  append_error_file "$VALIDATION_LOG" "$fetch_error" || true
+  /bin/rm -f "$fetch_error"
+  log_error "Failed to fetch the private VLESS source"
+  return 1
 }
 
 generate_and_validate() {
   local source="$1"
   local candidate="$2"
-  local validation_log="${LOG_DIR}/validation.log"
-
+  local mapping="${3:-$MAPPING_FILE}"
+  local validation_output
   resolve_dependencies || return $?
-  "$RUBY_BIN" "$GENERATOR" "$source" "$MAPPING_FILE" "$candidate" "$CONTROLLER_SOCKET" || return 1
-  "$MIHOMO_BIN" -t -d "$DATA_DIR" -f "$candidate" > "$validation_log" 2>&1 || {
-    log "Mihomo rejected the generated configuration; see ${validation_log}"
+  validation_output="$(/usr/bin/mktemp "${LOG_DIR}/validation.XXXXXX")" || return 1
+  "$RUBY_BIN" "$GENERATOR" "$source" "$mapping" "$candidate" "$CONTROLLER_SOCKET" > "$validation_output" 2>&1 || {
+    append_error_file "$VALIDATION_LOG" "$validation_output" || true
+    /bin/rm -f "$validation_output"
+    log_error "Failed to generate the mihomo configuration; see ${VALIDATION_LOG}"
     return 1
   }
+  "$MIHOMO_BIN" -t -d "$DATA_DIR" -f "$candidate" > "$validation_output" 2>&1 || {
+    append_error_file "$VALIDATION_LOG" "$validation_output" || true
+    /bin/rm -f "$validation_output"
+    log_error "Mihomo rejected the generated configuration; see ${VALIDATION_LOG}"
+    return 1
+  }
+  /bin/rm -f "$validation_output"
 }
 
 acquire_lock() {
@@ -172,7 +283,7 @@ acquire_lock() {
 
   if [[ -d "$lock_file" ]]; then
     /bin/rmdir "$lock_file" 2>/dev/null || {
-      log "${label} path is an unexpected non-empty directory: ${lock_file}"
+      log_error "${label} path is an unexpected non-empty directory: ${lock_file}"
       return 1
     }
   fi
@@ -184,7 +295,7 @@ acquire_lock() {
     /bin/sleep 0.1
   done
 
-  log "Timed out waiting for ${label}"
+  log_error "Timed out waiting for ${label}"
   return 75
 }
 
@@ -206,7 +317,7 @@ hot_reload_config() {
   pid="$(read_pid)" || return 1
   pid_belongs_to_mihomo "$pid" || return 1
   controller_ready || {
-    log "Mihomo controller socket is unavailable; update saved for the next restart"
+    log_error "Mihomo controller socket is unavailable; update saved for the next restart"
     return 1
   }
 
@@ -217,16 +328,15 @@ hot_reload_config() {
         --connect-timeout 1 --max-time 5 \
         --request PUT --header 'Content-Type: application/json' \
         --data-binary @- 'http://localhost/configs?force=true' >/dev/null; then
-    log "Mihomo hot reload failed; update saved for the next restart"
+    log_error "Mihomo hot reload failed; update saved for the next restart"
     return 1
   fi
 
   if ! ports_ready "$pid" || ! controller_ready; then
-    log "Mihomo hot reload completed but one or more TCP/UDP listeners are unavailable"
+    log_error "Mihomo hot reload completed but one or more TCP/UDP listeners are unavailable"
     return 1
   fi
 
-  log "Hot-reloaded the running mihomo configuration"
   return 0
 }
 
@@ -251,7 +361,6 @@ sync_config_locked() {
     else
       /bin/rm -f "$candidate"
     fi
-    log "Remote VLESS configuration synchronized and validated"
     LAST_SYNC_SOURCE="remote"
 
     if [[ "$runtime_changed" == true ]] && mihomo_running; then
@@ -274,7 +383,6 @@ sync_config_locked() {
       else
         /bin/rm -f "$candidate"
       fi
-      log "Remote synchronization failed; using last-known-good cache"
       LAST_SYNC_SOURCE="cache"
 
       if [[ "$runtime_changed" == true ]] && mihomo_running; then
@@ -285,7 +393,7 @@ sync_config_locked() {
     /bin/rm -f "$candidate"
   fi
 
-  log "No valid VLESS configuration is available"
+  log_error "No valid VLESS configuration is available"
   return 1
 }
 
@@ -294,6 +402,104 @@ sync_config() {
   sync_config_locked
   local exit_code=$?
   release_lock "$SYNC_LOCK_FILE"
+  return "$exit_code"
+}
+
+prepare_bridge_locked() {
+  local prepare_root="$1"
+  stop_bridge >/dev/null 2>&1 || {
+    log_error "Could not stop the running Bridge before profile preparation"
+    return 1
+  }
+
+  local remote_profile="${prepare_root}/remote.conf"
+  local prepared_profile="${prepare_root}/prepared.conf"
+  local prepared_mapping="${prepare_root}/nodes.tsv"
+  local fetched_source="${prepare_root}/source.yaml"
+  local prepared_runtime="${prepare_root}/mihomo.yaml"
+  local command_error="${prepare_root}/command.err"
+  local prepare_report=""
+
+  if [[ -n "$PROFILE_SOURCE_FILE" ]]; then
+    /bin/cp "$PROFILE_SOURCE_FILE" "$remote_profile" || return 1
+  elif ! /usr/bin/curl --fail --silent --show-error --location \
+      --connect-timeout 5 --max-time 30 \
+      "$REMOTE_PROFILE_URL" --output "$remote_profile" 2> "$command_error"; then
+    append_error_file "$VALIDATION_LOG" "$command_error" || true
+    log_error "Failed to download the remote Surge profile"
+    return 1
+  fi
+
+  if ! prepare_report="$("$RUBY_BIN" "$PREPARE_HELPER" \
+      "$remote_profile" "$prepared_profile" "$prepared_mapping" \
+      /usr/local/bin/surge-vless-bridge "$PORT_MIN" "$PORT_MAX" 2> "$command_error")"; then
+    append_error_file "$VALIDATION_LOG" "$command_error" || true
+    log_error "Failed to prepare the dynamic Surge Bridge policies; see ${VALIDATION_LOG}"
+    return 1
+  fi
+
+  if ! "$SURGE_CLI" --check "$prepared_profile" > "$command_error" 2>&1; then
+    append_error_file "$VALIDATION_LOG" "$command_error" || true
+    log_error "Surge rejected the prepared profile; see ${VALIDATION_LOG}"
+    return 1
+  fi
+
+  fetch_source "$fetched_source" || return 1
+  generate_and_validate "$fetched_source" "$prepared_runtime" "$prepared_mapping" || return 1
+
+  local profile_dir="${PROFILE_PATH:h}"
+  /bin/mkdir -p "$profile_dir" "$MAPPING_DIR" "$CACHE_DIR" "$RUNTIME_DIR" || {
+    log_error "Failed to create profile or Bridge state directories"
+    return 1
+  }
+  print -r -- "$$" > "$PREPARE_MARKER"
+
+  if [[ -f "$PROFILE_PATH" ]]; then
+    /bin/cp -p "$PROFILE_PATH" "${PROFILE_PATH}.backup" || {
+      log_error "Failed to back up the current Surge profile"
+      return 1
+    }
+  fi
+  /usr/bin/install -m 600 "$prepared_mapping" "${MAPPING_FILE}.new" &&
+    /usr/bin/install -m 600 "$fetched_source" "${CACHED_SOURCE}.new" &&
+    /usr/bin/install -m 600 "$prepared_runtime" "${RUNTIME_CONFIG}.new" &&
+    /usr/bin/install -m 600 "$prepared_profile" "${PROFILE_PATH}.new" &&
+    /bin/mv -f "${MAPPING_FILE}.new" "$MAPPING_FILE" &&
+    /bin/mv -f "${CACHED_SOURCE}.new" "$CACHED_SOURCE" &&
+    /bin/mv -f "${RUNTIME_CONFIG}.new" "$RUNTIME_CONFIG" &&
+    /bin/mv -f "${PROFILE_PATH}.new" "$PROFILE_PATH" || {
+      log_error "Failed to atomically install the prepared Bridge files"
+      return 1
+    }
+  /bin/rm -f "$PREPARE_MARKER"
+
+  print -r -- "$prepare_report"
+  print -r -- "prepared-profile: ${PROFILE_PATH}"
+  print -r -- "Restart Surge completely before using a VLESS policy."
+}
+
+prepare_bridge() {
+  resolve_dependencies || return $?
+  [[ -r "$PREPARE_HELPER" ]] || {
+    log_error "Profile preparation helper is missing: ${PREPARE_HELPER}"
+    return 69
+  }
+  [[ -x "$SURGE_CLI" ]] || {
+    log_error "surge-cli is missing: ${SURGE_CLI}"
+    return 69
+  }
+
+  acquire_lock "$PREPARE_LOCK_FILE" "profile preparation lock" || return $?
+  local prepare_root
+  prepare_root="$(/usr/bin/mktemp -d "${STATE_DIR}/prepare.XXXXXX")" || {
+    release_lock "$PREPARE_LOCK_FILE"
+    return 1
+  }
+
+  prepare_bridge_locked "$prepare_root"
+  local exit_code=$?
+  /bin/rm -rf -- "$prepare_root"
+  release_lock "$PREPARE_LOCK_FILE"
   return "$exit_code"
 }
 
@@ -348,12 +554,12 @@ ports_available() {
   for port in "${ports[@]}"; do
     owner="$(tcp_port_owner "$port")"
     if [[ -n "$owner" ]]; then
-      log "Local TCP port ${port} is occupied by ${owner}; refusing to start"
+      log_error "Local TCP port ${port} is occupied by ${owner}; run prepare before restarting Surge"
       return 1
     fi
     owner="$(udp_port_owner "$port")"
     if [[ -n "$owner" ]]; then
-      log "Local UDP port ${port} is occupied by ${owner}; refusing to start"
+      log_error "Local UDP port ${port} is occupied by ${owner}; run prepare before restarting Surge"
       return 1
     fi
   done
@@ -398,8 +604,6 @@ periodic_sync_monitor() {
   local now
   now="$(/bin/date +%s)"
   local next_sync=$(( now + SYNC_INTERVAL_SECONDS ))
-  log "Periodic remote synchronization enabled: interval=${SYNC_INTERVAL_SECONDS}s, retry=${SYNC_RETRY_SECONDS}s"
-
   while pid_belongs_to_mihomo "$mihomo_pid"; do
     /bin/sleep "$SYNC_POLL_SECONDS"
     pid_belongs_to_mihomo "$mihomo_pid" || break
@@ -408,10 +612,8 @@ periodic_sync_monitor() {
 
     if sync_config && [[ "$LAST_SYNC_SOURCE" == "remote" ]]; then
       next_sync=$(( now + SYNC_INTERVAL_SECONDS ))
-      log "Next periodic remote synchronization is scheduled in ${SYNC_INTERVAL_SECONDS}s"
     else
       next_sync=$(( now + SYNC_RETRY_SECONDS ))
-      log "Periodic remote synchronization did not reach GitHub; retrying in ${SYNC_RETRY_SECONDS}s"
     fi
   done
 }
@@ -450,23 +652,25 @@ stop_owned_mihomo() {
 start_or_attach() {
   local node_id="$1"
   launched_by_surge || {
-    log "Refusing a manual node start outside Surge external; use sync/status/check/diagnose instead"
+    log_error "Refusing a manual node start outside Surge external; use prepare/sync/status/check/diagnose instead"
     return 77
   }
+  acquire_lock "$PREPARE_LOCK_FILE" "profile preparation lock" || return $?
+  release_lock "$PREPARE_LOCK_FILE"
+  require_prepared_mapping || return $?
   valid_node_id "$node_id" || {
-    log "Unknown bridge node id: ${node_id}"
+    log_error "Unknown bridge node id: ${node_id}; run prepare and restart Surge"
     return 64
   }
 
   if bridge_ready; then
-    log "Reusing the existing mihomo process for ${node_id}"
     wait_for_existing_mihomo
     return $?
   fi
 
   if [[ -d "$STARTUP_LOCK_FILE" ]]; then
     /bin/rmdir "$STARTUP_LOCK_FILE" 2>/dev/null || {
-      log "Startup lock path is an unexpected non-empty directory: ${STARTUP_LOCK_FILE}"
+      log_error "Startup lock path is an unexpected non-empty directory: ${STARTUP_LOCK_FILE}"
       return 1
     }
   fi
@@ -479,7 +683,6 @@ start_or_attach() {
       break
     fi
     if bridge_ready; then
-      log "Attached to the shared mihomo process for ${node_id}"
       wait_for_existing_mihomo
       return $?
     fi
@@ -487,7 +690,7 @@ start_or_attach() {
   done
 
   if [[ "$startup_lock_acquired" != true ]]; then
-    log "Timed out waiting for the bridge startup lock"
+    log_error "Timed out waiting for the bridge startup lock"
     return 75
   fi
 
@@ -503,14 +706,14 @@ start_or_attach() {
   if mihomo_running; then
     local broken_pid
     broken_pid="$(read_pid)"
-    log "Existing mihomo pid=${broken_pid} is missing a TCP/UDP listener or controller socket; stopping it safely"
+    log_error "Existing mihomo pid=${broken_pid} is missing a TCP/UDP listener or controller socket; stopping it safely"
     /bin/kill "$broken_pid" 2>/dev/null || true
     for attempt in {1..30}; do
       pid_belongs_to_mihomo "$broken_pid" || break
       /bin/sleep 0.1
     done
     if pid_belongs_to_mihomo "$broken_pid"; then
-      log "Existing mihomo pid=${broken_pid} did not stop"
+      log_error "Existing mihomo pid=${broken_pid} did not stop"
       return 1
     fi
   fi
@@ -520,12 +723,17 @@ start_or_attach() {
   sync_config || return 1
   ports_available || return 1
 
-  "$MIHOMO_BIN" -d "$DATA_DIR" -f "$RUNTIME_CONFIG" >> "$MIHOMO_LOG" 2>&1 &
+  [[ -r "$LOG_WRITER" ]] || {
+    log_error "Mihomo log writer is missing: ${LOG_WRITER}"
+    return 69
+  }
+  "$MIHOMO_BIN" -d "$DATA_DIR" -f "$RUNTIME_CONFIG" \
+    > >("$RUBY_BIN" "$LOG_WRITER" "$MIHOMO_LOG" "$LOG_MAX_BYTES" "$LOG_BACKUPS" error-only) 2>&1 &
   local mihomo_pid=$!
   print -r -- "$mihomo_pid" > "$PID_FILE"
 
   if ! wait_for_ports "$mihomo_pid"; then
-    log "Mihomo did not open all fixed TCP/UDP listeners and the controller socket"
+    log_error "Mihomo did not open all prepared TCP/UDP listeners and the controller socket"
     /bin/kill "$mihomo_pid" 2>/dev/null || true
     /bin/rm -f "$PID_FILE"
     return 1
@@ -533,7 +741,6 @@ start_or_attach() {
 
   /bin/chmod 600 "$CONTROLLER_SOCKET" 2>/dev/null || true
 
-  log "Started shared mihomo pid=${mihomo_pid} for ${node_id}"
   release_lock "$STARTUP_LOCK_FILE"
   trap - EXIT
 
@@ -641,6 +848,14 @@ diagnose_bridge() {
     print -r -- "keychain-token: missing"
   fi
 
+  if require_prepared_mapping; then
+    local mapping_count
+    mapping_count="$(mapping_ids | /usr/bin/wc -l | /usr/bin/tr -d ' ')"
+    print -r -- "dynamic-mapping: ready (${mapping_count} nodes)"
+  else
+    print -r -- "dynamic-mapping: unavailable"
+  fi
+
   show_status || true
 
   if [[ -r "$RUNTIME_CONFIG" && -n "$MIHOMO_BIN" && -x "$MIHOMO_BIN" ]]; then
@@ -680,7 +895,7 @@ upgrade_bridge() {
 uninstall_bridge() {
   local uninstaller="${INSTALL_ROOT}/scripts/uninstall.sh"
   [[ -x "$uninstaller" ]] || {
-    log "Uninstaller is missing: ${uninstaller}"
+    log_error "Uninstaller is missing: ${uninstaller}"
     return 1
   }
   "$uninstaller" "$@"
@@ -688,11 +903,14 @@ uninstall_bridge() {
 
 command="${1:-}"
 case "$command" in
+  prepare)
+    prepare_bridge
+    ;;
   sync)
-    sync_config
+    require_prepared_mapping && sync_config
     ;;
   check)
-    sync_config && "$MIHOMO_BIN" -t -d "$DATA_DIR" -f "$RUNTIME_CONFIG"
+    require_prepared_mapping && sync_config && "$MIHOMO_BIN" -t -d "$DATA_DIR" -f "$RUNTIME_CONFIG"
     ;;
   diagnose|doctor)
     diagnose_bridge
@@ -714,7 +932,7 @@ case "$command" in
     stop_bridge
     ;;
   "")
-    log "Usage: surge-vless-bridge NODE_ID|sync|check|status|stop|diagnose|upgrade|uninstall|version"
+    log_error "Usage: surge-vless-bridge NODE_ID|prepare|sync|check|status|stop|diagnose|upgrade|uninstall|version"
     exit 64
     ;;
   *)

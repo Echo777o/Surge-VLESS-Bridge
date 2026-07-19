@@ -54,7 +54,7 @@ end
 runtime = {
   "allow-lan" => false,
   "mode" => "rule",
-  "log-level" => "warning",
+  "log-level" => "error",
   "ipv6" => false,
   "listeners" => listeners,
   "proxies" => selected_proxies,

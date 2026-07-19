@@ -11,10 +11,11 @@ system("/usr/bin/ruby", File.expand_path("../lib/generate_mihomo.rb", __dir__), 
 config = YAML.safe_load(File.read(generated, encoding: "UTF-8"), aliases: true)
 listeners = config.fetch("listeners")
 proxies = config.fetch("proxies")
+expected_count = File.readlines(mapping, encoding: "UTF-8").count { |line| !line.strip.empty? && !line.start_with?("#") }
 
-abort "expected nine listeners" unless listeners.length == 9
-abort "expected nine proxies" unless proxies.length == 9
-abort "listener ports are not unique" unless listeners.map { |entry| entry["port"] }.uniq.length == 9
+abort "listener count does not match mapping" unless listeners.length == expected_count
+abort "proxy count does not match mapping" unless proxies.length == expected_count
+abort "listener ports are not unique" unless listeners.map { |entry| entry["port"] }.uniq.length == expected_count
 abort "listener is not loopback-only" unless listeners.all? { |entry| entry["listen"] == "127.0.0.1" }
 abort "listener UDP is disabled" unless listeners.all? { |entry| entry["udp"] == true }
 abort "proxy UDP is disabled" unless proxies.all? { |entry| entry["udp"] == true }

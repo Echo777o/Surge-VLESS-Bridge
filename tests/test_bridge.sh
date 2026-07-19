@@ -7,13 +7,22 @@ umask 077
 PROJECT_ROOT="${0:A:h:h}"
 BRIDGE="${PROJECT_ROOT}/bin/surge-vless-bridge"
 FIXTURE="${PROJECT_ROOT}/tests/fixtures/source.yaml"
+PROFILE_FIXTURE="${PROJECT_ROOT}/tests/fixtures/surge.conf"
+PREPARE_HELPER="${PROJECT_ROOT}/lib/prepare_profile.rb"
 TEST_ROOT="$(/usr/bin/mktemp -d /private/tmp/surge-vless-bridge-test.XXXXXX)"
 STATE_DIR="${TEST_ROOT}/state"
 MAPPING="${TEST_ROOT}/nodes.tsv"
 SOURCE="${TEST_ROOT}/source.yaml"
+PROFILE="${TEST_ROOT}/surge.conf"
 
-/usr/bin/awk -F '\t' 'BEGIN{OFS="\t"} /^#/ {print; next} NF {$4=$4+1000; print}' \
-  "${PROJECT_ROOT}/config/nodes.tsv" > "$MAPPING"
+/usr/bin/ruby -e '
+content = File.read(ARGV.fetch(0), encoding: "UTF-8")
+content.gsub!(/(local-port\s*=\s*)(\d+)/) { "#{Regexp.last_match(1)}#{Regexp.last_match(2).to_i + 1000}" }
+File.write(ARGV.fetch(1), content, mode: "w:UTF-8")
+' "$PROFILE_FIXTURE" "$PROFILE"
+SURGE_VLESS_BRIDGE_TEST_ASSUME_FREE=1 /usr/bin/ruby "$PREPARE_HELPER" \
+  "$PROFILE" "${TEST_ROOT}/prepared.conf" "$MAPPING" \
+  /usr/local/bin/surge-vless-bridge 18891 19999 >/dev/null
 /bin/cp "$FIXTURE" "$SOURCE"
 /bin/mkdir -p "$STATE_DIR"
 print -r -- '999999' > "${STATE_DIR}/startup.lock"
@@ -69,13 +78,16 @@ Encoding.default_internal = Encoding::UTF_8
 path = ARGV.fetch(0)
 data = YAML.safe_load(File.read(path, encoding: "UTF-8"), aliases: true)
 proxy = data.fetch("proxies").first
-proxy["client-fingerprint"] = proxy["client-fingerprint"] == "firefox" ? "chrome" : "firefox"
+proxy["client-fingerprint"] = "safari"
 File.write(path, YAML.dump(data), mode: "w:UTF-8")
 ' "$SOURCE"
 
 auto_updated=false
 for attempt in {1..15}; do
-  if /usr/bin/grep -Fq 'Hot-reloaded the running mihomo configuration' "${STATE_DIR}/logs/bridge.log"; then
+  if /usr/bin/ruby -ryaml -e '
+config = YAML.safe_load(File.read(ARGV.fetch(0), encoding: "UTF-8"), aliases: true)
+exit(config.fetch("proxies").first["client-fingerprint"] == ARGV.fetch(1) ? 0 : 1)
+' "${STATE_DIR}/runtime/mihomo.yaml" "safari" 2>/dev/null; then
     auto_updated=true
     break
   fi
@@ -118,6 +130,10 @@ udp_exit=$?
 set -e
 [[ "$udp_exit" != 0 ]]
 /usr/bin/grep -Fq "Local UDP port ${first_port} is occupied" "${TEST_ROOT}/udp-conflict.log"
+if /usr/bin/grep -Eq 'Remote VLESS configuration synchronized|Hot-reloaded|Started shared mihomo|Reusing the existing mihomo|Periodic remote synchronization' "${STATE_DIR}/logs/bridge.log" 2>/dev/null; then
+  print -r -- 'Bridge error log contains an informational message' >&2
+  exit 1
+fi
 /bin/kill "$udp_holder"
 wait "$udp_holder" 2>/dev/null || true
 udp_holder=''
