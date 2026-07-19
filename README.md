@@ -19,7 +19,7 @@ GitHub token。安装器会检查 Homebrew、mihomo 和 Ruby；缺失的
 2. 安装到 `~/Library/Application Support/Surge/VLESS Bridge`。
 3. 创建稳定入口 `/usr/local/bin/surge-vless-bridge`。
 4. 隐藏输入并验证 GitHub token，然后写入 macOS Keychain。
-5. 下载并校验 `https://sub.calxx.com/surge`，保留完全托管标记后切换配置。
+5. 下载并校验远程 Surge 托管配置，保留完全托管标记后切换配置。
 6. 从 Surge 当前生效配置提取 Bridge 节点、源节点名和端口。
 7. 拉取私有 VLESS YAML，同时校验 Surge 和 mihomo 配置。
 
