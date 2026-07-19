@@ -15,6 +15,8 @@ the private `Echo777o/Loon_Scripts` repository.
   is opened.
 - Persistent logs contain errors only, use a 2 MiB limit, and retain three
   rotated backups. Review diagnostics before sharing them.
+- Invalid nodes and occupied listener ports are excluded from the active
+  runtime mapping so healthy listeners can continue in the shared core.
 
 If a credential is exposed, revoke it in GitHub immediately and create a new
 fine-grained token.

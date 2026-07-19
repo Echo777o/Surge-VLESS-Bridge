@@ -127,6 +127,29 @@ mapping_count="$(/usr/bin/awk -F '\t' '!/^#/ && NF {count++} END {print count+0}
 bridge_run stop >/dev/null
 wait "$managed_wrapper" 2>/dev/null || true
 
+/usr/bin/ruby -ryaml -e '
+data = YAML.safe_load(File.read(ARGV.fetch(0), encoding: "UTF-8"), aliases: true)
+data.fetch("proxies").delete_at(1)
+File.write(ARGV.fetch(0), YAML.dump(data), mode: "w:UTF-8")
+' "$SOURCE"
+bridge_run jp-dmit > "${TEST_ROOT}/invalid-node.log" 2>&1 & invalid_wrapper=$!
+invalid_ready=false
+for attempt in {1..100}; do
+  if bridge_run status >/dev/null 2>&1; then
+    invalid_ready=true
+    break
+  fi
+  /bin/sleep 0.1
+done
+[[ "$invalid_ready" == true ]]
+active_count="$(/usr/bin/awk -F '\t' '!/^#/ && NF {count++} END {print count+0}' "${STATE_DIR}/config/active-nodes.tsv")"
+[[ "$active_count" == 7 ]]
+! /usr/bin/grep -Fq $'jp-kddi\t' "${STATE_DIR}/config/active-nodes.tsv"
+/usr/bin/grep -Fq 'Disabled Bridge node' "${STATE_DIR}/logs/bridge.log"
+bridge_run stop >/dev/null
+wait "$invalid_wrapper" 2>/dev/null || true
+/bin/cp "$FIXTURE" "$SOURCE"
+
 /bin/sleep 30 & innocent_pid=$!
 print -r -- "$innocent_pid" > "${STATE_DIR}/mihomo.pid"
 bridge_run stop >/dev/null
@@ -144,12 +167,19 @@ for attempt in {1..30}; do
   /bin/sleep 0.1
 done
 
-set +e
-bridge_run jp-dmit > "${TEST_ROOT}/udp-conflict.log" 2>&1
-udp_exit=$?
-set -e
-[[ "$udp_exit" != 0 ]]
-/usr/bin/grep -Fq "Local UDP port ${first_port} is occupied" "${TEST_ROOT}/udp-conflict.log"
+bridge_run jp-dmit > "${TEST_ROOT}/udp-conflict.log" 2>&1 & conflict_wrapper=$!
+conflict_ready=false
+for attempt in {1..100}; do
+  if bridge_run status >/dev/null 2>&1; then
+    conflict_ready=true
+    break
+  fi
+  /bin/sleep 0.1
+done
+[[ "$conflict_ready" == true ]]
+! /usr/bin/awk -F '\t' -v port="$first_port" '!/^#/ && $4 == port {found=1} END {exit found ? 0 : 1}' \
+  "${STATE_DIR}/config/active-nodes.tsv"
+/usr/bin/grep -Fq "Disabled managed node on UDP port ${first_port}" "${STATE_DIR}/logs/bridge.log"
 if /usr/bin/grep -Eq 'Remote VLESS configuration synchronized|Hot-reloaded|Started shared mihomo|Reusing the existing mihomo|Periodic remote synchronization' "${STATE_DIR}/logs/bridge.log" 2>/dev/null; then
   print -r -- 'Bridge error log contains an informational message' >&2
   exit 1
@@ -157,6 +187,8 @@ fi
 /bin/kill "$udp_holder"
 wait "$udp_holder" 2>/dev/null || true
 udp_holder=''
+bridge_run stop >/dev/null
+wait "$conflict_wrapper" 2>/dev/null || true
 
 cleanup
 trap - EXIT INT TERM

@@ -18,6 +18,8 @@ DATA_DIR="${STATE_DIR}/mihomo-data"
 LOG_DIR="${STATE_DIR}/logs"
 MAPPING_DIR="${STATE_DIR}/config"
 MAPPING_FILE="${SURGE_VLESS_BRIDGE_MAPPING_FILE:-${MAPPING_DIR}/nodes.tsv}"
+AVAILABLE_MAPPING_FILE="${SURGE_VLESS_BRIDGE_AVAILABLE_MAPPING_FILE:-${MAPPING_DIR}/available-nodes.tsv}"
+ACTIVE_MAPPING_FILE="${SURGE_VLESS_BRIDGE_ACTIVE_MAPPING_FILE:-${MAPPING_DIR}/active-nodes.tsv}"
 STARTUP_LOCK_FILE="${STATE_DIR}/startup.lock"
 SYNC_LOCK_FILE="${STATE_DIR}/sync.lock"
 PID_FILE="${STATE_DIR}/mihomo.pid"
@@ -152,16 +154,24 @@ resolve_dependencies() {
 }
 
 mapping_ids() {
-  /usr/bin/awk -F '\t' '!/^#/ && NF {print $1}' "$MAPPING_FILE"
+  local mapping="${1:-$MAPPING_FILE}"
+  /usr/bin/awk -F '\t' '!/^#/ && NF {print $1}' "$mapping"
 }
 
 mapping_ports() {
-  /usr/bin/awk -F '\t' '!/^#/ && NF {print $4}' "$MAPPING_FILE"
+  local mapping="${1:-$ACTIVE_MAPPING_FILE}"
+  /usr/bin/awk -F '\t' '!/^#/ && NF {print $4}' "$mapping"
 }
 
 valid_node_id() {
   local requested="$1"
   mapping_ids | /usr/bin/grep -Fxq -- "$requested"
+}
+
+active_node_id() {
+  local requested="$1"
+  [[ -s "$ACTIVE_MAPPING_FILE" ]] || return 1
+  mapping_ids "$ACTIVE_MAPPING_FILE" | /usr/bin/grep -Fxq -- "$requested"
 }
 
 require_mapping() {
@@ -244,26 +254,96 @@ fetch_source() {
   return 1
 }
 
+validate_generated_candidate() {
+  local source="$1"
+  local mapping="$2"
+  local candidate="$3"
+  local validation_output="$4"
+  : > "$candidate"
+  : > "$validation_output"
+  "$RUBY_BIN" "$GENERATOR" "$source" "$mapping" "$candidate" "$CONTROLLER_SOCKET" > "$validation_output" 2>&1 || return 1
+  "$MIHOMO_BIN" -t -d "$DATA_DIR" -f "$candidate" > "$validation_output" 2>&1
+}
+
+install_active_mapping() {
+  local source_mapping="$1"
+  /usr/bin/install -m 600 "$source_mapping" "${ACTIVE_MAPPING_FILE}.new" &&
+    /bin/mv -f "${ACTIVE_MAPPING_FILE}.new" "$ACTIVE_MAPPING_FILE"
+}
+
 generate_and_validate() {
   local source="$1"
   local candidate="$2"
-  local mapping="${3:-$MAPPING_FILE}"
-  local validation_output
+  local mapping="${3:-}"
+  if [[ -z "$mapping" ]]; then
+    if [[ -s "$AVAILABLE_MAPPING_FILE" ]]; then
+      mapping="$AVAILABLE_MAPPING_FILE"
+    else
+      mapping="$MAPPING_FILE"
+    fi
+  fi
+
+  local validation_output healthy_mapping single_mapping single_candidate line node_id surge_name
+  local valid_count=0
   resolve_dependencies || return $?
   validation_output="$(/usr/bin/mktemp "${LOG_DIR}/validation.XXXXXX")" || return 1
-  "$RUBY_BIN" "$GENERATOR" "$source" "$mapping" "$candidate" "$CONTROLLER_SOCKET" > "$validation_output" 2>&1 || {
-    append_error_file "$VALIDATION_LOG" "$validation_output" || true
+
+  if validate_generated_candidate "$source" "$mapping" "$candidate" "$validation_output"; then
+    install_active_mapping "$mapping" || {
+      /bin/rm -f "$validation_output"
+      return 1
+    }
     /bin/rm -f "$validation_output"
-    log_error "Failed to generate the mihomo configuration; see ${VALIDATION_LOG}"
+    return 0
+  fi
+
+  healthy_mapping="$(/usr/bin/mktemp "${MAPPING_DIR}/healthy.XXXXXX")" || {
+    /bin/rm -f "$validation_output"
     return 1
   }
-  "$MIHOMO_BIN" -t -d "$DATA_DIR" -f "$candidate" > "$validation_output" 2>&1 || {
+  print -r -- $'# id\tsource_name\tsurge_name\tlocal_port\taddress' > "$healthy_mapping"
+
+  while IFS= read -r line; do
+    [[ -n "$line" && "$line" != \#* ]] || continue
+    node_id="$(print -r -- "$line" | /usr/bin/awk -F '\t' '{print $1}')"
+    surge_name="$(print -r -- "$line" | /usr/bin/awk -F '\t' '{print $3}')"
+    single_mapping="$(/usr/bin/mktemp "${MAPPING_DIR}/single.XXXXXX")" || continue
+    single_candidate="$(/usr/bin/mktemp "${RUNTIME_DIR}/single.XXXXXX")" || {
+      /bin/rm -f "$single_mapping"
+      continue
+    }
+    print -r -- $'# id\tsource_name\tsurge_name\tlocal_port\taddress' > "$single_mapping"
+    print -r -- "$line" >> "$single_mapping"
+
+    if validate_generated_candidate "$source" "$single_mapping" "$single_candidate" "$validation_output"; then
+      print -r -- "$line" >> "$healthy_mapping"
+      (( valid_count++ ))
+    else
+      append_error_file "$VALIDATION_LOG" "$validation_output" || true
+      log_error "Disabled Bridge node ${surge_name} (${node_id}): its VLESS configuration is invalid; other ports remain available"
+    fi
+    /bin/rm -f "$single_mapping" "$single_candidate"
+  done < "$mapping"
+
+  if (( valid_count == 0 )); then
+    /bin/rm -f "$validation_output" "$healthy_mapping"
+    log_error "No individually valid VLESS node is available"
+    return 1
+  fi
+
+  if ! validate_generated_candidate "$source" "$healthy_mapping" "$candidate" "$validation_output"; then
     append_error_file "$VALIDATION_LOG" "$validation_output" || true
-    /bin/rm -f "$validation_output"
-    log_error "Mihomo rejected the generated configuration; see ${VALIDATION_LOG}"
+    /bin/rm -f "$validation_output" "$healthy_mapping"
+    log_error "Mihomo rejected the aggregate healthy-node configuration; see ${VALIDATION_LOG}"
+    return 1
+  fi
+
+  install_active_mapping "$healthy_mapping" || {
+    /bin/rm -f "$validation_output" "$healthy_mapping"
     return 1
   }
-  /bin/rm -f "$validation_output"
+  /bin/rm -f "$validation_output" "$healthy_mapping"
+  return 0
 }
 
 acquire_lock() {
@@ -331,11 +411,19 @@ hot_reload_config() {
 }
 
 sync_config_locked() {
-  local fetched candidate
+  local fetched candidate active_backup active_existed=false
   LAST_SYNC_SOURCE="none"
-  fetched="$(/usr/bin/mktemp "${CACHE_DIR}/source.XXXXXX")" || return 1
+  active_backup="$(/usr/bin/mktemp "${MAPPING_DIR}/active-backup.XXXXXX")" || return 1
+  if [[ -s "$ACTIVE_MAPPING_FILE" ]]; then
+    /bin/cp "$ACTIVE_MAPPING_FILE" "$active_backup"
+    active_existed=true
+  fi
+  fetched="$(/usr/bin/mktemp "${CACHE_DIR}/source.XXXXXX")" || {
+    /bin/rm -f "$active_backup"
+    return 1
+  }
   candidate="$(/usr/bin/mktemp "${RUNTIME_DIR}/mihomo.XXXXXX")" || {
-    /bin/rm -f "$fetched"
+    /bin/rm -f "$fetched" "$active_backup"
     return 1
   }
 
@@ -354,15 +442,27 @@ sync_config_locked() {
     LAST_SYNC_SOURCE="remote"
 
     if [[ "$runtime_changed" == true ]] && mihomo_running; then
-      hot_reload_config || return 1
+      if ! hot_reload_config; then
+        if [[ "$active_existed" == true ]]; then
+          /bin/cp "$active_backup" "$ACTIVE_MAPPING_FILE"
+        else
+          /bin/rm -f "$ACTIVE_MAPPING_FILE"
+        fi
+        /bin/rm -f "$active_backup"
+        return 1
+      fi
     fi
+    /bin/rm -f "$active_backup"
     return 0
   fi
 
   /bin/rm -f "$fetched" "$candidate"
 
   if [[ -r "$CACHED_SOURCE" ]]; then
-    candidate="$(/usr/bin/mktemp "${RUNTIME_DIR}/mihomo.XXXXXX")" || return 1
+    candidate="$(/usr/bin/mktemp "${RUNTIME_DIR}/mihomo.XXXXXX")" || {
+      /bin/rm -f "$active_backup"
+      return 1
+    }
     if generate_and_validate "$CACHED_SOURCE" "$candidate"; then
       local runtime_changed=true
       if [[ -r "$RUNTIME_CONFIG" ]] && /usr/bin/cmp -s "$candidate" "$RUNTIME_CONFIG"; then
@@ -376,14 +476,24 @@ sync_config_locked() {
       LAST_SYNC_SOURCE="cache"
 
       if [[ "$runtime_changed" == true ]] && mihomo_running; then
-        hot_reload_config || return 1
+        if ! hot_reload_config; then
+          if [[ "$active_existed" == true ]]; then
+            /bin/cp "$active_backup" "$ACTIVE_MAPPING_FILE"
+          else
+            /bin/rm -f "$ACTIVE_MAPPING_FILE"
+          fi
+          /bin/rm -f "$active_backup"
+          return 1
+        fi
       fi
+      /bin/rm -f "$active_backup"
       return 0
     fi
     /bin/rm -f "$candidate"
   fi
 
   log_error "No valid VLESS configuration is available"
+  /bin/rm -f "$active_backup"
   return 1
 }
 
@@ -444,6 +554,7 @@ refresh_mapping_from_surge() {
       log_error "Failed to install the dynamic Bridge mapping"
       return 1
     }
+  /bin/rm -f "$AVAILABLE_MAPPING_FILE" "$ACTIVE_MAPPING_FILE"
   /bin/rm -f "$active_profile" "$candidate_mapping" "$command_error"
   print -r -- "$extraction_report"
 }
@@ -492,23 +603,39 @@ udp_port_ready_for_pid() {
     /usr/bin/grep -Fxq -- "$pid"
 }
 
-ports_available() {
-  local port owner
-  local -a ports
-  ports=("${(@f)$(mapping_ports)}")
-  for port in "${ports[@]}"; do
+build_available_mapping() {
+  require_mapping || return $?
+  local candidate line port owner available_count=0
+  candidate="$(/usr/bin/mktemp "${MAPPING_DIR}/available.XXXXXX")" || return 1
+  print -r -- $'# id\tsource_name\tsurge_name\tlocal_port\taddress' > "$candidate"
+
+  while IFS= read -r line; do
+    [[ -n "$line" && "$line" != \#* ]] || continue
+    port="$(print -r -- "$line" | /usr/bin/awk -F '\t' '{print $4}')"
     owner="$(tcp_port_owner "$port")"
     if [[ -n "$owner" ]]; then
-      log_error "Local TCP port ${port} is occupied by ${owner}; change it in the remote Surge profile, refresh, and restart Surge"
-      return 1
+      log_error "Disabled managed node on TCP port ${port}: occupied by ${owner}; other Bridge ports remain available"
+      continue
     fi
     owner="$(udp_port_owner "$port")"
     if [[ -n "$owner" ]]; then
-      log_error "Local UDP port ${port} is occupied by ${owner}; change it in the remote Surge profile, refresh, and restart Surge"
-      return 1
+      log_error "Disabled managed node on UDP port ${port}: occupied by ${owner}; other Bridge ports remain available"
+      continue
     fi
-  done
-  return 0
+    print -r -- "$line" >> "$candidate"
+    (( available_count++ ))
+  done < "$MAPPING_FILE"
+
+  if (( available_count == 0 )); then
+    /bin/rm -f "$candidate"
+    log_error "All managed Bridge ports are unavailable"
+    return 1
+  fi
+  /usr/bin/install -m 600 "$candidate" "${AVAILABLE_MAPPING_FILE}.new" &&
+    /bin/mv -f "${AVAILABLE_MAPPING_FILE}.new" "$AVAILABLE_MAPPING_FILE"
+  local exit_code=$?
+  /bin/rm -f "$candidate"
+  return "$exit_code"
 }
 
 ports_ready() {
@@ -602,9 +729,9 @@ start_or_attach() {
   }
 
   if bridge_ready; then
-    valid_node_id "$node_id" || {
-      log_error "Unknown bridge node id: ${node_id}; refresh the Surge subscription and restart Surge"
-      return 64
+    active_node_id "$node_id" || {
+      log_error "Bridge node ${node_id} is disabled, but other managed ports remain available"
+      return 78
     }
     wait_for_existing_mihomo
     return $?
@@ -639,9 +766,9 @@ start_or_attach() {
   trap 'release_lock "$STARTUP_LOCK_FILE"' EXIT
 
   if bridge_ready; then
-    valid_node_id "$node_id" || {
-      log_error "Unknown bridge node id: ${node_id}; refresh the Surge subscription and restart Surge"
-      return 64
+    active_node_id "$node_id" || {
+      log_error "Bridge node ${node_id} is disabled, but other managed ports remain available"
+      return 78
     }
     release_lock "$STARTUP_LOCK_FILE"
     trap - EXIT
@@ -672,8 +799,8 @@ start_or_attach() {
     log_error "Unknown bridge node id in the active Surge profile: ${node_id}"
     return 64
   }
+  build_available_mapping || return 1
   sync_config || return 1
-  ports_available || return 1
 
   [[ -r "$LOG_WRITER" ]] || {
     log_error "Mihomo log writer is missing: ${LOG_WRITER}"
@@ -804,6 +931,13 @@ diagnose_bridge() {
     local mapping_count
     mapping_count="$(mapping_ids | /usr/bin/wc -l | /usr/bin/tr -d ' ')"
     print -r -- "dynamic-mapping: ready (${mapping_count} nodes)"
+    if [[ -s "$ACTIVE_MAPPING_FILE" ]]; then
+      local active_count
+      active_count="$(mapping_ids "$ACTIVE_MAPPING_FILE" | /usr/bin/wc -l | /usr/bin/tr -d ' ')"
+      print -r -- "healthy-mapping: ready (${active_count} nodes)"
+    else
+      print -r -- "healthy-mapping: pending cold start"
+    fi
   else
     print -r -- "dynamic-mapping: unavailable"
   fi
@@ -830,9 +964,13 @@ diagnose_bridge() {
 
 check_bridge() {
   if mihomo_running; then
-    require_mapping || return $?
+    [[ -s "$AVAILABLE_MAPPING_FILE" ]] || {
+      log_error "Available-node mapping is missing while mihomo is running"
+      return 66
+    }
   else
     refresh_mapping_from_surge || return $?
+    build_available_mapping || return $?
   fi
   sync_config && "$MIHOMO_BIN" -t -d "$DATA_DIR" -f "$RUNTIME_CONFIG"
 }

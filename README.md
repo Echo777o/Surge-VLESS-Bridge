@@ -36,6 +36,7 @@ GitHub token。安装器会检查 Homebrew、mihomo 和 Ruby；缺失的
 - 启动时同步一次私有 GitHub YAML。
 - 运行期间每 48 小时检查一次；变化经过 mihomo 校验后使用 Unix Socket 热加载。
 - GitHub 暂时不可用时继续使用最后一次有效缓存，并在 15 分钟后重试。
+- 单个节点缺失、参数无效或端口冲突时只禁用该节点，其余健康端口继续工作。
 - 启动锁、同步锁、PID 归属和 TCP/UDP 监听都经过检查。
 - Controller Socket 位于权限为 `700` 的 state 目录，不暴露 TCP API。
 
@@ -53,8 +54,12 @@ GitHub token。安装器会检查 Homebrew、mihomo 和 Ruby；缺失的
 执行额外命令。
 
 完全托管模式下，Surge 配置中的 `local-port` 是唯一权威值。若 TCP 或 UDP 端口
-被其他程序占用，Bridge 会拒绝启动并记录冲突进程；请在远程配置中换端口，
-再次刷新订阅并重启 Surge。Bridge 不会私自更换端口，避免与 Surge 连接目标不一致。
+被其他程序占用，Bridge 会禁用该节点并记录冲突进程，其他端口不受影响；请在
+远程配置中换端口，再次刷新订阅并重启 Surge。Bridge 不会私自更换端口，避免
+与 Surge 连接目标不一致。
+
+节点级错误可以隔离，但所有监听仍共享一个 mihomo 进程；若核心进程本身崩溃，
+所有端口会同时中断并由下一次 Surge external 调用重新启动。
 
 ## 运维命令
 
