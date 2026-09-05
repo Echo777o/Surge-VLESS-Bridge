@@ -17,14 +17,14 @@ Dir.mktmpdir("surge-vless-mapping.") do |directory|
   ) || abort("mapping extraction failed")
 
   rows = File.readlines(mapping, chomp: true, encoding: "UTF-8").reject { |line| line.start_with?("#") }
-  abort "expected nine mappings" unless rows.length == 9
+  abort "expected ten mappings" unless rows.length == 10
 
   parsed = rows.map { |line| line.split("\t", -1) }
   ids = parsed.map { |row| row[0] }
   sources = parsed.map { |row| row[1] }
   ports = parsed.map { |row| Integer(row[3], 10) }
   abort "duplicate IDs" unless ids.uniq.length == ids.length
-  abort "ports do not match the managed profile" unless ports == (17_891..17_899).to_a
+  abort "ports do not match the managed profile" unless ports == (17_891..17_900).to_a
   abort "source name was not parsed" unless sources.first == "🇯🇵 DMIT"
 
   reduced_source = File.join(directory, "reduced.conf")
@@ -42,7 +42,7 @@ Dir.mktmpdir("surge-vless-mapping.") do |directory|
     out: File::NULL
   ) || abort("reduced mapping extraction failed")
   reduced_rows = File.readlines(reduced_mapping, encoding: "UTF-8").reject { |line| line.start_with?("#") }
-  abort "dynamic node removal was not reflected" unless reduced_rows.length == 8
+  abort "dynamic node removal was not reflected" unless reduced_rows.length == 9
 
   duplicate_source = File.join(directory, "duplicate.conf")
   duplicate_text = File.read(fixture, encoding: "UTF-8").sub("local-port = 17892", "local-port = 17891")

@@ -29,11 +29,13 @@ abort "duplicate local port" unless mappings.map { |entry| entry["local_port"] }
 
 source = YAML.safe_load(File.read(source_path, encoding: "UTF-8"), aliases: true)
 source_proxies = source.fetch("proxies")
+supported_proxy_types = %w[vless mieru].freeze
 
 selected_proxies = mappings.map do |mapping|
   proxy = source_proxies.find { |candidate| candidate["name"] == mapping["source_name"] }
-  abort "missing VLESS node: #{mapping["source_name"]}" unless proxy
-  abort "node is not VLESS: #{mapping["source_name"]}" unless proxy["type"].to_s.downcase == "vless"
+  abort "missing Bridge node: #{mapping["source_name"]}" unless proxy
+  proxy_type = proxy["type"].to_s.downcase
+  abort "unsupported Bridge node type #{proxy_type.inspect}: #{mapping["source_name"]}" unless supported_proxy_types.include?(proxy_type)
 
   proxy = Marshal.load(Marshal.dump(proxy))
   proxy["udp"] = true

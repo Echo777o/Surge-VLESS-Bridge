@@ -120,7 +120,7 @@ for attempt in {1..100}; do
 done
 [[ "$managed_ready" == true ]]
 mapping_count="$(/usr/bin/awk -F '\t' '!/^#/ && NF {count++} END {print count+0}' "$MAPPING")"
-[[ "$mapping_count" == 8 ]] || {
+[[ "$mapping_count" == 9 ]] || {
   print -r -- "managed restart did not rebuild the mapping: ${mapping_count}" >&2
   exit 1
 }
@@ -143,7 +143,7 @@ for attempt in {1..100}; do
 done
 [[ "$invalid_ready" == true ]]
 active_count="$(/usr/bin/awk -F '\t' '!/^#/ && NF {count++} END {print count+0}' "${STATE_DIR}/config/active-nodes.tsv")"
-[[ "$active_count" == 7 ]]
+[[ "$active_count" == 8 ]]
 ! /usr/bin/grep -Fq $'jp-kddi\t' "${STATE_DIR}/config/active-nodes.tsv"
 /usr/bin/grep -Fq 'Disabled Bridge node' "${STATE_DIR}/logs/bridge.log"
 bridge_run stop >/dev/null

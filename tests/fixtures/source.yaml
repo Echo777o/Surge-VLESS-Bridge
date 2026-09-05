@@ -80,3 +80,14 @@ proxies:
     tls: true
     servername: example.com
     client-fingerprint: chrome
+  - name: 🇯🇵 NB Mieru
+    type: mieru
+    server: 192.0.2.20
+    port: 14171
+    transport: TCP
+    udp: true
+    username: example-user
+    password: example-password
+    multiplexing: MULTIPLEXING_OFF
+    handshake-mode: HANDSHAKE_NO_WAIT
+    traffic-pattern: CLnk+9YGEAAiCAgBEAEYBCAIKgUIABCAATICCAA=

@@ -88,7 +88,7 @@ File.readlines(source_path, chomp: true, encoding: "UTF-8").each do |line|
   source_name = args[1]
   safe_text!("Bridge policy name", policy_name)
   safe_text!("Bridge ID", node_id)
-  safe_text!("VLESS source name", source_name)
+  safe_text!("Bridge source name", source_name)
   abort "invalid Bridge ID: #{node_id}" unless node_id.match?(/\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z/)
 
   port_fields = parsed.select { |key, _value| key == "local-port" }
@@ -115,7 +115,7 @@ abort "Surge profile has too many Bridge external policies" if entries.length > 
 {
   "Bridge ID" => entries.map { |entry| entry[:node_id] },
   "Surge policy name" => entries.map { |entry| entry[:policy_name] },
-  "VLESS source name" => entries.map { |entry| entry[:source_name] },
+  "Bridge source name" => entries.map { |entry| entry[:source_name] },
   "local-port" => entries.map { |entry| entry[:local_port] }
 }.each do |label, values|
   abort "duplicate #{label}" unless values.uniq.length == values.length

@@ -30,7 +30,7 @@ output="$(
   "$BRIDGE" check
 )"
 
-print -r -- "$output" | /usr/bin/grep -Fq 'mapped-nodes: 9'
+print -r -- "$output" | /usr/bin/grep -Fq 'mapped-nodes: 10'
 [[ -s "${STATE_DIR}/config/nodes.tsv" ]]
 [[ -s "${STATE_DIR}/config/available-nodes.tsv" ]]
 [[ -s "${STATE_DIR}/config/active-nodes.tsv" ]]

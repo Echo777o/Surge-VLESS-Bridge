@@ -20,5 +20,9 @@ abort "listener is not loopback-only" unless listeners.all? { |entry| entry["lis
 abort "listener UDP is disabled" unless listeners.all? { |entry| entry["udp"] == true }
 abort "proxy UDP is disabled" unless proxies.all? { |entry| entry["udp"] == true }
 abort "controller socket is missing" unless config["external-controller-unix"] == controller_socket
+abort "supported proxy types were not preserved" unless proxies.map { |entry| entry["type"] }.uniq.sort == %w[mieru vless]
+mieru = proxies.find { |entry| entry["type"] == "mieru" }
+abort "Mieru transport was not preserved" unless mieru["transport"] == "TCP"
+abort "Mieru traffic pattern was not preserved" unless mieru["traffic-pattern"].to_s.end_with?("=")
 
 puts "generator validation passed"

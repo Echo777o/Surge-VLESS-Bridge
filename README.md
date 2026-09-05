@@ -1,11 +1,11 @@
 # Surge VLESS Bridge
 
-在 Surge Mac 中通过一个本地 mihomo 进程使用动态数量的 VLESS 节点。Surge
+在 Surge Mac 中通过一个本地 mihomo 进程使用动态数量的 VLESS 与 Mieru 节点。Surge
 `external` 策略共享同一个核心，同时保留独立的 SOCKS5 TCP/UDP 端口。
 
 ## 一键安装
 
-要求：macOS、Surge Mac，以及能够读取远程 VLESS 节点源的 Fine-grained
+要求：macOS、Surge Mac，以及能够读取远程 mihomo 节点源的 Fine-grained
 GitHub token。安装器会检查 Homebrew、mihomo 和 Ruby；缺失的
 依赖会交互式安装。
 
@@ -21,18 +21,18 @@ GitHub token。安装器会检查 Homebrew、mihomo 和 Ruby；缺失的
 4. 隐藏输入并验证 GitHub token，然后写入 macOS Keychain。
 5. 下载并校验远程 Surge 托管配置，保留完全托管标记后切换配置。
 6. 从 Surge 当前生效配置提取 Bridge 节点、源节点名和端口。
-7. 拉取私有 VLESS YAML，同时校验 Surge 和 mihomo 配置。
+7. 拉取私有 mihomo YAML，同时校验 Surge 和 mihomo 配置。
 
 安装器不会把 token、节点 UUID、生成配置或缓存写入本仓库。
 
 ## 工作方式
 
 ```text
-应用 → Surge → 127.0.0.1:动态端口 → 一个 mihomo → 远程 VLESS
+应用 → Surge → 127.0.0.1:动态端口 → 一个 mihomo → 远程 VLESS/Mieru
 ```
 
 - Surge 负责刷新和加载远程托管配置，Bridge 不下载或改写该订阅。
-- Surge 重启后首次使用任意 VLESS 策略时，Bridge 从当前生效配置重建全部映射。
+- Surge 重启后首次使用任意 Bridge 策略时，Bridge 从当前生效配置重建全部映射。
 - 启动时同步一次私有 GitHub YAML。
 - 运行期间每 48 小时检查一次；变化经过 mihomo 校验后使用 Unix Socket 热加载。
 - GitHub 暂时不可用时继续使用最后一次有效缓存，并在 15 分钟后重试。
@@ -49,7 +49,7 @@ GitHub token。安装器会检查 Homebrew、mihomo 和 Ruby；缺失的
 🇯🇵 DMIT VLESS = external, exec = "/usr/local/bin/surge-vless-bridge", args = "jp-dmit", args = "🇯🇵 DMIT", local-port = 17891, udp-relay = true
 ```
 
-修改远程 VLESS 节点数量、名称或端口后，只需在 Surge 中手工刷新远程订阅，
+修改远程 Bridge 节点数量、名称或端口后，只需在 Surge 中手工刷新远程订阅，
 然后完整退出并重新打开 Surge。Bridge 会在冷启动时读取 Surge 当前配置，无需
 执行额外命令。
 
